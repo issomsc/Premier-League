@@ -12,7 +12,7 @@ import streamlit as st
 # ==============================================================================
 # 1. CONFIGURACIÓN INICIAL Y RESOLUCIÓN DE CREDENCIALES
 # ==============================================================================
-DEFAULT_API_KEY = "e801ac05dfda4012aab8e4ff161d8502"  # <-- Mantén las comillas y coloca tu clave si no usas secrets/env
+DEFAULT_API_KEY = "e801ac05dfda4012aab8e4ff161d8502"
 STANDINGS_URL = "https://api.football-data.org/v4/competitions/PL/standings"
 MATCHES_URL = "https://api.football-data.org/v4/competitions/PL/matches"
 DB_PATH = "pl_quant_edge_live.db"
@@ -55,25 +55,29 @@ st.markdown(
 )
 
 
-def resolve_api_key() -> str:
-    """Lee FOOTBALL_DATA_API_KEY desde st.secrets, variable de entorno o DEFAULT_API_KEY."""
+def resolve_api_key_with_source() -> Tuple[str, str]:
+    """Devuelve (token, origen) buscando en st.secrets, entorno o DEFAULT_API_KEY."""
     try:
         secret_val = str(st.secrets.get("FOOTBALL_DATA_API_KEY", "")).strip()
         if secret_val:
-            return secret_val
+            return secret_val, "st.secrets"
     except Exception:
         pass
 
     env_val = (os.getenv("FOOTBALL_DATA_API_KEY") or "").strip()
     if env_val:
-        return env_val
+        return env_val, "os.getenv"
 
-    return (DEFAULT_API_KEY or "").strip()
+    default_val = (DEFAULT_API_KEY or "").strip()
+    if default_val and default_val != "e801ac05dfda4012aab8e4ff161d8502":
+        return default_val, "DEFAULT_API_KEY"
+
+    return "", "NINGUNA"
 
 
 def mask_api_key(key: str) -> str:
     cleaned = (key or "").strip()
-    if not cleaned or cleaned == "e801ac05dfda4012aab8e4ff161d8502":
+    if not cleaned:
         return "NO CONFIGURADA"
     if len(cleaned) <= 8:
         return f"{cleaned[:2]}*** (len={len(cleaned)})"
@@ -177,11 +181,11 @@ def _parse_http_error(resp: requests.Response, endpoint_name: str) -> Tuple[str,
 
 def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
     clean_key = (api_key or "").strip()
-    if not clean_key or clean_key == "e801ac05dfda4012aab8e4ff161d8502":
+    if not clean_key:
         return (
             False,
             "SIN API KEY",
-            "Configura FOOTBALL_DATA_API_KEY en .streamlit/secrets.toml, en el entorno o en la barra lateral.",
+            "Configura FOOTBALL_DATA_API_KEY en .streamlit/secrets.toml, en el entorno o en DEFAULT_API_KEY.",
             {},
         )
 
@@ -191,7 +195,6 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
     }
     session = requests.Session()
 
-    # 1) Tabla de posiciones oficial
     try:
         r_standings = session.get(STANDINGS_URL, headers=headers, timeout=15)
     except requests.exceptions.SSLError as exc:
@@ -243,7 +246,6 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
             }
         )
 
-    # 2) Calendario oficial de partidos
     try:
         r_matches = session.get(MATCHES_URL, headers=headers, timeout=15)
     except requests.exceptions.SSLError as exc:
@@ -444,67 +446,45 @@ def evaluate_fixture(
 
 
 # ==============================================================================
-# 5. ESTADO DE CONEXIÓN Y BARRA LATERAL CON FORMULARIO Y SPINNER
+# 5. RESOLUCIÓN AUTOMÁTICA EN CADA EJECUCIÓN Y DIAGNÓSTICO DE ENTORNO
 # ==============================================================================
 conn = init_ledger_db()
+resolved_token, token_source = resolve_api_key_with_source()
 
-if "api_key" not in st.session_state:
-    st.session_state.api_key = resolve_api_key()
-
-if "live_payload" not in st.session_state:
+ok, code_str, detail, payload = fetch_live_pl_data(resolved_token)
+st.session_state.api_key = resolved_token
+st.session_state.connected = ok
+st.session_state.status_code = code_str
+st.session_state.status_detail = detail
+if ok:
+    st.session_state.live_payload = payload
+else:
     st.session_state.live_payload = {}
-    st.session_state.connected = False
-    st.session_state.status_code = "DESCONECTADO"
-    st.session_state.status_detail = "Sin conexión activa con la API."
-    st.session_state.boot_checked = False
-
-
-def connect_and_load(key_val: str) -> None:
-    cleaned = (key_val or "").strip()
-    st.session_state.api_key = cleaned
-    ok, code_str, detail, payload = fetch_live_pl_data(cleaned)
-    st.session_state.connected = ok
-    st.session_state.status_code = code_str
-    st.session_state.status_detail = detail
-    st.session_state.live_payload = payload if ok else {}
-
-
-if not st.session_state.boot_checked:
-    st.session_state.boot_checked = True
-    connect_and_load(st.session_state.api_key)
 
 
 with st.sidebar:
     st.title("🔌 Conexión API")
 
-    with st.form("api_connect_form"):
-        key_input = st.text_input(
-            "API Key (football-data.org)",
-            value=st.session_state.api_key,
-            type="password",
-            placeholder="Pega tu X-Auth-Token aquí",
-        )
-        submitted_conn = st.form_submit_button("🔄 Conectar y Actualizar", use_container_width=True)
+    with st.expander("🛠️ Diagnóstico de Credenciales y Ruta", expanded=not ok):
+        st.caption(f"**Ruta de ejecución:** `{os.getcwd()}`")
+        st.caption(f"**Archivo actual:** `{__file__}`")
+        st.caption(f"**Origen detectado:** `{token_source}`")
+        st.caption(f"**Longitud del token:** `{len(resolved_token)}`")
 
-    if submitted_conn:
-        with st.spinner("Consultando football-data.org..."):
-            connect_and_load(key_input)
-        st.rerun()
+    st.caption(f"Token activo: `{mask_api_key(resolved_token)}`")
 
-    st.caption(f"Token activo: `{mask_api_key(st.session_state.api_key)}`")
-
-    box_cls = "status-ok" if st.session_state.connected else "status-err"
+    box_cls = "status-ok" if ok else "status-err"
     st.markdown(
         f"""
         <div class="status-box {box_cls}">
-            <strong>{st.session_state.status_code}</strong><br/>
-            <span>{st.session_state.status_detail}</span>
+            <strong>{code_str}</strong><br/>
+            <span>{detail}</span>
         </div>
         """,
         unsafe_allow_html=True,
     )
 
-    if st.session_state.connected:
+    if ok:
         st.divider()
         st.subheader("🎯 Filtros (> 2.00 & +EV)")
         min_odds = st.slider("Cuota mínima", min_value=2.01, max_value=6.00, value=2.05, step=0.05)
@@ -523,8 +503,8 @@ with st.sidebar:
 # ==============================================================================
 st.title("⚽ PL Quant Edge — Premier League Live Engine")
 
-if not st.session_state.connected:
-    st.error(f"**{st.session_state.status_code}:** {st.session_state.status_detail}")
+if not ok:
+    st.error(f"**{code_str}:** {detail}")
     st.caption("No se muestra información de equipos, calendario ni pronósticos sin conexión activa con la API.")
     st.stop()
 
@@ -536,7 +516,7 @@ teams = st.session_state.live_payload["teams"]
 fixtures = st.session_state.live_payload["fixtures"]
 season_label = st.session_state.live_payload["season"]
 
-st.success(f"**{st.session_state.status_code}:** {st.session_state.status_detail}")
+st.success(f"**{code_str}:** {detail}")
 
 evaluated_fixtures = [
     {
@@ -682,7 +662,7 @@ with tab2:
         b_odds = b3.number_input("Cuota", min_value=1.01, max_value=100.0, value=2.15, step=0.05)
         b_stake = b4.number_input("Stake ($)", min_value=0.01, max_value=100000.0, value=25.0, step=5.0)
         if st.form_submit_button("Registrar Apuesta"):
-            user_hash = hash_identifier(st.session_state.api_key)
+            user_hash = hash_identifier(resolved_token)
             conn.execute(
                 """
                 INSERT INTO bet_ledger (user_token_hash, match_label, market_label, odds, stake, result, pnl, created_at)
