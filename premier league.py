@@ -444,7 +444,7 @@ def evaluate_fixture(
 
 
 # ==============================================================================
-# 5. ESTADO DE CONEXIÓN Y BARRA LATERAL
+# 5. ESTADO DE CONEXIÓN Y BARRA LATERAL CON FORMULARIO Y SPINNER
 # ==============================================================================
 conn = init_ledger_db()
 
@@ -476,14 +476,19 @@ if not st.session_state.boot_checked:
 
 with st.sidebar:
     st.title("🔌 Conexión API")
-    key_input = st.text_input(
-        "API Key (football-data.org)",
-        value=st.session_state.api_key,
-        type="password",
-        placeholder="Pega tu X-Auth-Token aquí",
-    )
-    if st.button("🔄 Conectar y Actualizar", use_container_width=True):
-        connect_and_load(key_input)
+
+    with st.form("api_connect_form"):
+        key_input = st.text_input(
+            "API Key (football-data.org)",
+            value=st.session_state.api_key,
+            type="password",
+            placeholder="Pega tu X-Auth-Token aquí",
+        )
+        submitted_conn = st.form_submit_button("🔄 Conectar y Actualizar", use_container_width=True)
+
+    if submitted_conn:
+        with st.spinner("Consultando football-data.org..."):
+            connect_and_load(key_input)
         st.rerun()
 
     st.caption(f"Token activo: `{mask_api_key(st.session_state.api_key)}`")
