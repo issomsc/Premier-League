@@ -1,12 +1,10 @@
 import hashlib
-import json
 import math
 import os
 import sqlite3
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
-import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
@@ -26,7 +24,6 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-# Estilos oscuros sobrios y de alto contraste
 st.markdown(
     """
     <style>
@@ -173,6 +170,91 @@ def hash_identifier(raw: str) -> str:
     return hashlib.sha256(f"{salt}:{raw}".encode("utf-8")).hexdigest()
 
 
+def save_teams_to_db(conn: sqlite3.Connection, teams: List[Dict[str, Any]], season: str = SEASON_LABEL) -> None:
+    now_iso = datetime.utcnow().isoformat(timespec="seconds")
+    cur = conn.cursor()
+    for t in teams:
+        cur.execute(
+            """
+            INSERT INTO teams (
+                api_id, name, short_name, season, played, won, draw, lost,
+                goals_for, goals_against, points, corners_for_avg, corners_against_avg, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(api_id) DO UPDATE SET
+                name = excluded.name,
+                short_name = excluded.short_name,
+                season = excluded.season,
+                played = excluded.played,
+                won = excluded.won,
+                draw = excluded.draw,
+                lost = excluded.lost,
+                goals_for = excluded.goals_for,
+                goals_against = excluded.goals_against,
+                points = excluded.points,
+                corners_for_avg = excluded.corners_for_avg,
+                corners_against_avg = excluded.corners_against_avg,
+                updated_at = excluded.updated_at
+            """,
+            (
+                t["api_id"],
+                t["name"],
+                t["short"],
+                season,
+                t["p"],
+                t["w"],
+                t["d"],
+                t["l"],
+                t["gf"],
+                t["ga"],
+                t["pts"],
+                t.get("cf", 5.3),
+                t.get("ca", 5.0),
+                now_iso,
+            ),
+        )
+    conn.commit()
+
+
+def calculate_pnl(stake: float, odds: float, result: str) -> float:
+    if result == "WON":
+        return round(stake * (odds - 1.0), 2)
+    if result == "LOST":
+        return round(-stake, 2)
+    return 0.0
+
+
+def update_bet_in_db(
+    conn: sqlite3.Connection,
+    bet_id: int,
+    match_label: str,
+    market_label: str,
+    odds: float,
+    stake: float,
+    result: str,
+) -> None:
+    pnl = calculate_pnl(float(stake), float(odds), result)
+    conn.execute(
+        """
+        UPDATE bet_ledger
+        SET match_label = ?,
+            market_label = ?,
+            odds = ?,
+            stake = ?,
+            result = ?,
+            pnl = ?
+        WHERE bet_id = ?
+        """,
+        (match_label.strip(), market_label.strip(), float(odds), float(stake), result, pnl, int(bet_id)),
+    )
+    conn.commit()
+
+
+def delete_bet_from_db(conn: sqlite3.Connection, bet_id: int) -> None:
+    conn.execute("DELETE FROM bet_ledger WHERE bet_id = ?", (int(bet_id),))
+    conn.commit()
+
+
 # ==============================================================================
 # 3. DATASET DE RESPALDO (PREMIER LEAGUE 2026/27) Y PARTIDOS DE JORNADA
 # ==============================================================================
@@ -243,59 +325,10 @@ DEFAULT_FIXTURES: List[Dict[str, Any]] = [
 ]
 
 
-def save_teams_to_db(conn: sqlite3.Connection, teams: List[Dict[str, Any]], season: str = SEASON_LABEL) -> None:
-    now_iso = datetime.utcnow().isoformat(timespec="seconds")
-    cur = conn.cursor()
-    for t in teams:
-        cur.execute(
-            """
-            INSERT INTO teams (
-                api_id, name, short_name, season, played, won, draw, lost,
-                goals_for, goals_against, points, corners_for_avg, corners_against_avg, updated_at
-            )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(api_id) DO UPDATE SET
-                name = excluded.name,
-                short_name = excluded.short_name,
-                season = excluded.season,
-                played = excluded.played,
-                won = excluded.won,
-                draw = excluded.draw,
-                lost = excluded.lost,
-                goals_for = excluded.goals_for,
-                goals_against = excluded.goals_against,
-                points = excluded.points,
-                corners_for_avg = excluded.corners_for_avg,
-                corners_against_avg = excluded.corners_against_avg,
-                updated_at = excluded.updated_at
-            """,
-            (
-                t["api_id"],
-                t["name"],
-                t["short"],
-                season,
-                t["p"],
-                t["w"],
-                t["d"],
-                t["l"],
-                t["gf"],
-                t["ga"],
-                t["pts"],
-                t.get("cf", 5.3),
-                t.get("ca", 5.0),
-                now_iso,
-            ),
-        )
-    conn.commit()
-
-
 # ==============================================================================
 # 4. SINCRONIZACIÓN CON API DE FOOTBALL-DATA Y DIAGNÓSTICO HTTP EXACTO
 # ==============================================================================
 def sync_football_data(api_key: str) -> Tuple[Optional[List[Dict[str, Any]]], str, str, str]:
-    """
-    Devuelve: (lista_equipos_o_None, estado_categoria, codigo_exacto, mensaje_diagnostico)
-    """
     clean_key = (api_key or "").strip()
     if not clean_key:
         return (
@@ -469,7 +502,6 @@ def evaluate_fixture(
             if (i + j) > 2:
                 p_over_25 += p_ij
 
-    # Córners esperados aproximados por Poisson
     exp_corners_h = (home_t.get("cf", 5.3) * 0.55 + away_t.get("ca", 5.0) * 0.45) * 1.04
     exp_corners_a = (away_t.get("cf", 5.1) * 0.55 + home_t.get("ca", 5.0) * 0.45) * 0.96
     exp_corners_total = exp_corners_h + exp_corners_a
@@ -597,7 +629,6 @@ with st.sidebar:
             st.session_state.api_code = "RESPALDO"
             st.session_state.api_msg = "Cargado dataset local de la Premier League 2026/27."
 
-    # Indicador HTTP exacto en la barra lateral
     cat = st.session_state.api_status_cat
     css_cls = "status-ok" if cat == "ok" else ("status-err" if cat == "err" else "status-warn")
     st.markdown(
@@ -629,7 +660,6 @@ with st.sidebar:
 st.title("⚽ PL Quant Edge — Premier League Poisson & +EV Engine")
 st.caption(f"Temporada {SEASON_LABEL} · Análisis probabilístico de 1X2, BTTS, Over 2.5, Combos y Córners con foco en cuotas > 2.00")
 
-# Banner superior con diagnóstico exacto
 if st.session_state.api_status_cat == "ok":
     st.success(f"**{st.session_state.api_code}:** {st.session_state.api_msg}")
 elif st.session_state.api_status_cat == "err":
@@ -706,7 +736,6 @@ with tab1:
 
     st.info(f"📰 **Contexto / Noticias:** {current_fx['news_note']}")
 
-    # Permitir editar noticias y cuotas en caliente
     with st.expander("✏️ Ajustar cuotas del bookmaker y noticias para este partido"):
         c_n1, c_n2 = st.columns(2)
         new_nh = c_n1.number_input("Multiplicador noticias Local", min_value=0.70, max_value=1.30, value=float(current_fx["news_home"]), step=0.01)
@@ -790,7 +819,7 @@ with tab2:
         b_col1, b_col2, b_col3, b_col4 = st.columns(4)
         b_match = b_col1.text_input("Partido", value=fixture_labels[0] if fixture_labels else "")
         b_sel = b_col2.text_input("Selección", value=all_qualified_picks[0]["Selección"] if all_qualified_picks else "Gana Local")
-        b_odds = b_col3.number_input("Cuota tomada", min_value=1.01, max_value=50.0, value=2.15, step=0.05)
+        b_odds = b_col3.number_input("Cuota tomada", min_value=1.01, max_value=100.0, value=2.15, step=0.05)
         b_stake = b_col4.number_input("Monto apostado ($)", min_value=1.0, max_value=100000.0, value=25.0, step=5.0)
         submitted_bet = st.form_submit_button("Registrar en Bitácora")
 
@@ -801,16 +830,78 @@ with tab2:
                 INSERT INTO bet_ledger (user_token_hash, match_label, market_label, odds, stake, result, pnl, created_at)
                 VALUES (?, ?, ?, ?, ?, 'PENDING', 0.0, ?)
                 """,
-                (user_hash, b_match, b_sel, b_odds, b_stake, datetime.utcnow().isoformat(timespec="seconds")),
+                (user_hash, b_match.strip(), b_sel.strip(), float(b_odds), float(b_stake), datetime.utcnow().isoformat(timespec="seconds")),
             )
             conn.commit()
             st.success("Apuesta registrada en la base de datos local.")
+            st.rerun()
 
     ledger_df = pd.read_sql_query(
-        "SELECT bet_id AS ID, match_label AS Partido, market_label AS Selección, odds AS Cuota, stake AS Stake, result AS Estado, pnl AS PnL, created_at AS Fecha_UTC FROM bet_ledger ORDER BY bet_id DESC",
+        """
+        SELECT
+            bet_id AS ID,
+            match_label AS Partido,
+            market_label AS Selección,
+            odds AS Cuota,
+            stake AS Stake,
+            result AS Estado,
+            pnl AS PnL,
+            created_at AS Fecha_UTC
+        FROM bet_ledger
+        ORDER BY bet_id DESC
+        """,
         conn,
     )
     st.dataframe(ledger_df, use_container_width=True, hide_index=True)
+
+    st.divider()
+    st.subheader("🛠️ Modificar o Eliminar Apuesta de la Bitácora")
+
+    bets_for_edit = pd.read_sql_query(
+        "SELECT bet_id, match_label, market_label, odds, stake, result FROM bet_ledger ORDER BY bet_id DESC",
+        conn,
+    )
+
+    if bets_for_edit.empty:
+        st.caption("No hay apuestas registradas en la bitácora todavía.")
+    else:
+        id_options = bets_for_edit["bet_id"].tolist()
+        selected_bet_id = st.selectbox(
+            "Selecciona el ID de la apuesta:",
+            options=id_options,
+            format_func=lambda bid: (
+                f"#{bid} · {bets_for_edit.loc[bets_for_edit['bet_id'] == bid, 'match_label'].values[0]} "
+                f"({bets_for_edit.loc[bets_for_edit['bet_id'] == bid, 'result'].values[0]})"
+            ),
+        )
+
+        row_data = bets_for_edit[bets_for_edit["bet_id"] == selected_bet_id].iloc[0]
+
+        with st.form("edit_delete_bet_form"):
+            e_col1, e_col2 = st.columns(2)
+            edit_match = e_col1.text_input("Partido", value=str(row_data["match_label"]))
+            edit_sel = e_col2.text_input("Selección", value=str(row_data["market_label"]))
+
+            e_col3, e_col4, e_col5 = st.columns(3)
+            edit_odds = e_col3.number_input("Cuota", min_value=1.01, max_value=100.0, value=float(row_data["odds"]), step=0.05)
+            edit_stake = e_col4.number_input("Stake ($)", min_value=0.01, max_value=100000.0, value=float(row_data["stake"]), step=5.0)
+            result_choices = ["PENDING", "WON", "LOST", "VOID"]
+            curr_res = str(row_data["result"]) if str(row_data["result"]) in result_choices else "PENDING"
+            edit_result = e_col5.selectbox("Estado / Resultado", options=result_choices, index=result_choices.index(curr_res))
+
+            btn_upd, btn_del = st.columns(2)
+            save_changes = btn_upd.form_submit_button("💾 Guardar Cambios", use_container_width=True)
+            delete_record = btn_del.form_submit_button("🗑️ Eliminar Apuesta", use_container_width=True)
+
+            if save_changes:
+                update_bet_in_db(conn, selected_bet_id, edit_match, edit_sel, edit_odds, edit_stake, edit_result)
+                st.success(f"Apuesta #{selected_bet_id} actualizada y PnL recalculado.")
+                st.rerun()
+
+            if delete_record:
+                delete_bet_from_db(conn, selected_bet_id)
+                st.warning(f"Apuesta #{selected_bet_id} eliminada de la bitácora.")
+                st.rerun()
 
 
 with tab3:
