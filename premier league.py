@@ -3,16 +3,16 @@ import math
 import os
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 
 import pandas as pd
 import requests
 import streamlit as st
 
 # ==============================================================================
-# 1. CONFIGURACIÓN INICIAL (MODO ESTRICTAMENTE CONECTADO A API)
+# 1. CONFIGURACIÓN INICIAL Y RESOLUCIÓN DE CREDENCIALES
 # ==============================================================================
-DEFAULT_API_KEY = "e801ac05dfda4012aab8e4ff161d8502"  # <-- Coloca aquí tu clave de football-data.org
+DEFAULT_API_KEY = "e801ac05dfda4012aab8e4ff161d8502"  # <-- Mantén las comillas y coloca tu clave si no usas secrets/env
 STANDINGS_URL = "https://api.football-data.org/v4/competitions/PL/standings"
 MATCHES_URL = "https://api.football-data.org/v4/competitions/PL/matches"
 DB_PATH = "pl_quant_edge_live.db"
@@ -41,10 +41,11 @@ st.markdown(
             padding: 10px 14px;
             border-radius: 8px;
             font-family: monospace;
-            font-size: 0.9rem;
+            font-size: 0.88rem;
             border: 1px solid #334155;
             background-color: #0f172a;
             margin-bottom: 12px;
+            word-break: break-word;
         }
         .status-ok { border-color: #10b981; color: #6ee7b7; }
         .status-err { border-color: #ef4444; color: #fca5a5; }
@@ -54,8 +55,33 @@ st.markdown(
 )
 
 
+def resolve_api_key() -> str:
+    """Lee FOOTBALL_DATA_API_KEY desde st.secrets, variable de entorno o DEFAULT_API_KEY."""
+    try:
+        secret_val = str(st.secrets.get("FOOTBALL_DATA_API_KEY", "")).strip()
+        if secret_val:
+            return secret_val
+    except Exception:
+        pass
+
+    env_val = (os.getenv("FOOTBALL_DATA_API_KEY") or "").strip()
+    if env_val:
+        return env_val
+
+    return (DEFAULT_API_KEY or "").strip()
+
+
+def mask_api_key(key: str) -> str:
+    cleaned = (key or "").strip()
+    if not cleaned or cleaned == "e801ac05dfda4012aab8e4ff161d8502":
+        return "NO CONFIGURADA"
+    if len(cleaned) <= 8:
+        return f"{cleaned[:2]}*** (len={len(cleaned)})"
+    return f"{cleaned[:4]}...{cleaned[-4:]} (len={len(cleaned)})"
+
+
 # ==============================================================================
-# 2. BASE DE DATOS LOCAL PARA BITÁCORA DE USUARIO (SQLITE)
+# 2. BASE DE DATOS LOCAL PARA BITÁCORA (SQLITE)
 # ==============================================================================
 def init_ledger_db() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False)
@@ -123,68 +149,79 @@ def delete_bet_from_db(conn: sqlite3.Connection, bet_id: int) -> None:
 
 
 # ==============================================================================
-# 3. CONSULTA ESTRICTA A FOOTBALL-DATA API (SIN DATOS DE RESPALDO)
+# 3. CONSULTA ESTRICTA A FOOTBALL-DATA API CON DIAGNÓSTICO COMPLETO
 # ==============================================================================
-def _parse_http_error(resp: requests.Response) -> Tuple[str, str]:
+def _parse_http_error(resp: requests.Response, endpoint_name: str) -> Tuple[str, str]:
     code = resp.status_code
-    msg = resp.reason or "Error HTTP"
+    api_detail = resp.reason or "Sin detalle"
+    raw_snippet = ""
     try:
         payload = resp.json()
-        if isinstance(payload, dict) and payload.get("message"):
-            msg = payload["message"]
+        if isinstance(payload, dict):
+            api_detail = payload.get("message") or payload.get("error") or api_detail
     except ValueError:
-        pass
+        raw_snippet = (resp.text or "")[:180].strip()
 
     explanations = {
-        401: "Token inválido o faltante (401 Unauthorized).",
-        403: "Acceso denegado por permisos o plan de API (403 Forbidden).",
-        429: "Límite de solicitudes por minuto excedido (429 Too Many Requests).",
+        400: f"[{endpoint_name}] Solicitud mal formada (400): {api_detail}",
+        401: f"[{endpoint_name}] Token rechazado o inválido (401): {api_detail}",
+        403: f"[{endpoint_name}] Acceso denegado a la competición/recurso (403): {api_detail}",
+        404: f"[{endpoint_name}] Recurso no encontrado (404): {api_detail}",
+        429: f"[{endpoint_name}] Límite de peticiones superado (429): {api_detail}",
     }
-    return f"HTTP {code}", explanations.get(code, f"Respuesta HTTP {code}: {msg}")
+    base_msg = explanations.get(code, f"[{endpoint_name}] HTTP {code}: {api_detail}")
+    if raw_snippet:
+        base_msg = f"{base_msg} | Respuesta: {raw_snippet}"
+    return f"HTTP {code}", base_msg
 
 
 def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
-    """
-    Consulta /standings y /matches en tiempo real.
-    Si falla cualquier conexión o el estado HTTP no es 200, devuelve connected=False y payload vacío.
-    """
     clean_key = (api_key or "").strip()
     if not clean_key or clean_key == "e801ac05dfda4012aab8e4ff161d8502":
         return (
             False,
             "SIN API KEY",
-            "Configura una API key válida de football-data.org para conectar y mostrar datos.",
+            "Configura FOOTBALL_DATA_API_KEY en .streamlit/secrets.toml, en el entorno o en la barra lateral.",
             {},
         )
 
-    headers = {"X-Auth-Token": clean_key}
+    headers = {
+        "X-Auth-Token": clean_key,
+        "Accept": "application/json",
+    }
+    session = requests.Session()
 
+    # 1) Tabla de posiciones oficial
     try:
-        r_standings = requests.get(STANDINGS_URL, headers=headers, timeout=12)
+        r_standings = session.get(STANDINGS_URL, headers=headers, timeout=15)
+    except requests.exceptions.SSLError as exc:
+        return False, "ERROR SSL / CERTIFICADO", f"Fallo TLS/SSL en {STANDINGS_URL}: {exc}", {}
     except requests.exceptions.ConnectionError as exc:
-        return False, "ERROR DE RED / CONEXIÓN", f"Sin conexión con football-data.org: {exc}", {}
+        return False, "ERROR DE RED / CONEXIÓN", f"No se pudo conectar a {STANDINGS_URL}: {exc}", {}
     except requests.exceptions.Timeout:
-        return False, "TIMEOUT DE RED", "Tiempo de espera agotado al consultar /standings.", {}
+        return False, "TIMEOUT DE RED", f"Tiempo de espera agotado (15s) en {STANDINGS_URL}.", {}
     except requests.exceptions.RequestException as exc:
-        return False, "ERROR DE RED", f"Fallo de red al consultar /standings: {exc}", {}
+        return False, "ERROR DE PETICIÓN", f"Error inesperado en /standings: {exc}", {}
 
     if r_standings.status_code != 200:
-        code_str, detail = _parse_http_error(r_standings)
+        code_str, detail = _parse_http_error(r_standings, "STANDINGS")
         return False, code_str, detail, {}
 
     try:
         standings_json = r_standings.json()
-    except ValueError:
-        return False, "HTTP 200 (JSON INVÁLIDO)", "Respuesta /standings no válida.", {}
+    except ValueError as exc:
+        return False, "JSON INVÁLIDO", f"Error al decodificar JSON de /standings: {exc}", {}
 
     total_table = []
     for grp in standings_json.get("standings", []):
         if grp.get("type") == "TOTAL":
             total_table = grp.get("table", [])
             break
+    if not total_table and standings_json.get("standings"):
+        total_table = standings_json["standings"][0].get("table", [])
 
     if not total_table:
-        return False, "SIN DATOS DE TABLA", "La API no devolvió filas en la clasificación TOTAL.", {}
+        return False, "TABLA VACÍA", "La API respondió HTTP 200 pero sin filas en la clasificación.", {}
 
     teams: List[Dict[str, Any]] = []
     for row in total_table:
@@ -206,34 +243,29 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
             }
         )
 
-    # Consulta de partidos reales del calendario en la API
+    # 2) Calendario oficial de partidos
     try:
-        r_matches = requests.get(
-            MATCHES_URL,
-            headers=headers,
-            params={"status": "SCHEDULED"},
-            timeout=12,
-        )
-        if r_matches.status_code != 200:
-            r_matches = requests.get(MATCHES_URL, headers=headers, timeout=12)
+        r_matches = session.get(MATCHES_URL, headers=headers, timeout=15)
+    except requests.exceptions.SSLError as exc:
+        return False, "ERROR SSL / CERTIFICADO", f"Fallo TLS/SSL en {MATCHES_URL}: {exc}", {}
     except requests.exceptions.ConnectionError as exc:
-        return False, "ERROR DE RED / CONEXIÓN", f"Sin conexión al consultar /matches: {exc}", {}
+        return False, "ERROR DE RED / CONEXIÓN", f"No se pudo conectar a {MATCHES_URL}: {exc}", {}
     except requests.exceptions.Timeout:
-        return False, "TIMEOUT DE RED", "Tiempo de espera agotado al consultar /matches.", {}
+        return False, "TIMEOUT DE RED", f"Tiempo de espera agotado (15s) en {MATCHES_URL}.", {}
     except requests.exceptions.RequestException as exc:
-        return False, "ERROR DE RED", f"Fallo de red al consultar /matches: {exc}", {}
+        return False, "ERROR DE PETICIÓN", f"Error inesperado en /matches: {exc}", {}
 
     if r_matches.status_code != 200:
-        code_str, detail = _parse_http_error(r_matches)
+        code_str, detail = _parse_http_error(r_matches, "MATCHES")
         return False, code_str, detail, {}
 
     try:
         matches_json = r_matches.json()
-    except ValueError:
-        return False, "HTTP 200 (JSON INVÁLIDO)", "Respuesta /matches no válida.", {}
+    except ValueError as exc:
+        return False, "JSON INVÁLIDO", f"Error al decodificar JSON de /matches: {exc}", {}
 
     raw_matches = matches_json.get("matches", [])
-    upcoming = [m for m in raw_matches if m.get("status") in ("SCHEDULED", "TIMED")]
+    upcoming = [m for m in raw_matches if m.get("status") in ("SCHEDULED", "TIMED", "IN_PLAY", "PAUSED")]
     selected_matches = upcoming if upcoming else raw_matches[-10:]
 
     fixtures: List[Dict[str, Any]] = []
@@ -242,7 +274,7 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
         away_name = ((m.get("awayTeam") or {}).get("name")) or "Visitante"
         utc_raw = (m.get("utcDate") or "")[:16].replace("T", " ")
         matchday = m.get("matchday", "—")
-        status = m.get("status", "SCHEDULED")
+        status = m.get("status", "TIMED")
 
         fixtures.append(
             {
@@ -268,12 +300,12 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
         )
 
     if not fixtures:
-        return False, "SIN PARTIDOS", "La API no devolvió partidos de la Premier League.", {}
+        return False, "SIN PARTIDOS", "La API no devolvió partidos programados o recientes.", {}
 
     season_info = standings_json.get("season") or {}
-    season_label = f"{(season_info.get('startDate') or '')[:4]}/{(season_info.get('endDate') or '')[2:4]}".strip("/")
-    if len(season_label) < 4:
-        season_label = "Actual"
+    start_yr = (season_info.get("startDate") or "")[:4]
+    end_yr = (season_info.get("endDate") or "")[2:4]
+    season_label = f"{start_yr}/{end_yr}" if start_yr and end_yr else "Actual"
 
     return (
         True,
@@ -288,7 +320,7 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
 
 
 # ==============================================================================
-# 4. MOTOR MATEMÁTICO POISSON, +EV (> 2.00) Y KELLY
+# 4. MOTOR MATEMÁTICO POISSON, +EV (> 2.00) Y CRITERIO DE KELLY
 # ==============================================================================
 def poisson_pmf(k: int, lam: float) -> float:
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
@@ -417,7 +449,7 @@ def evaluate_fixture(
 conn = init_ledger_db()
 
 if "api_key" not in st.session_state:
-    st.session_state.api_key = os.getenv("FOOTBALL_DATA_API_KEY") or DEFAULT_API_KEY
+    st.session_state.api_key = resolve_api_key()
 
 if "live_payload" not in st.session_state:
     st.session_state.live_payload = {}
@@ -428,8 +460,9 @@ if "live_payload" not in st.session_state:
 
 
 def connect_and_load(key_val: str) -> None:
-    st.session_state.api_key = key_val
-    ok, code_str, detail, payload = fetch_live_pl_data(key_val)
+    cleaned = (key_val or "").strip()
+    st.session_state.api_key = cleaned
+    ok, code_str, detail, payload = fetch_live_pl_data(cleaned)
     st.session_state.connected = ok
     st.session_state.status_code = code_str
     st.session_state.status_detail = detail
@@ -447,10 +480,13 @@ with st.sidebar:
         "API Key (football-data.org)",
         value=st.session_state.api_key,
         type="password",
+        placeholder="Pega tu X-Auth-Token aquí",
     )
     if st.button("🔄 Conectar y Actualizar", use_container_width=True):
         connect_and_load(key_input)
         st.rerun()
+
+    st.caption(f"Token activo: `{mask_api_key(st.session_state.api_key)}`")
 
     box_cls = "status-ok" if st.session_state.connected else "status-err"
     st.markdown(
