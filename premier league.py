@@ -3,7 +3,7 @@ import math
 import os
 import sqlite3
 from datetime import datetime
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 import requests
@@ -322,10 +322,17 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
 
 
 # ==============================================================================
-# 4. MOTOR MATEMÁTICO POISSON, +EV (> 2.00) Y CRITERIO DE KELLY
+# 4. MOTOR MATEMÁTICO POISSON, CUOTA JUSTA, +EV (> 2.00) Y KELLY
 # ==============================================================================
 def poisson_pmf(k: int, lam: float) -> float:
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
+
+
+def calculate_fair_odds(prob: float, min_prob: float = 1e-4) -> Optional[float]:
+    """Calcula la cuota justa teórica (1 / p) a partir de la probabilidad del modelo."""
+    if prob is None or prob < min_prob:
+        return None
+    return round(1.0 / prob, 2)
 
 
 def evaluate_fixture(
@@ -405,9 +412,11 @@ def evaluate_fixture(
 
     evaluated_markets = []
     for m_type, label, prob, odd in markets:
+        fair_odd = calculate_fair_odds(prob)
         ev = (prob * odd) - 1.0
         ev_pct = ev * 100.0
         implied_prob = (1.0 / odd) if odd > 0 else 1.0
+        edge_vs_fair_pct = ((odd / fair_odd) - 1.0) * 100.0 if fair_odd else 0.0
 
         if odd > 1.0 and ev > 0:
             raw_kelly = ev / (odd - 1.0)
@@ -424,7 +433,9 @@ def evaluate_fixture(
                 "seleccion": label,
                 "prob_modelo": prob,
                 "prob_implicita": implied_prob,
+                "cuota_justa": fair_odd,
                 "cuota": odd,
+                "edge_justa_pct": edge_vs_fair_pct,
                 "ev_pct": ev_pct,
                 "kelly_pct": adj_kelly * 100.0,
                 "stake": stake_amount,
@@ -547,6 +558,7 @@ for item in evaluated_fixtures:
                     "Mercado": m["mercado"],
                     "Selección": m["seleccion"],
                     "Prob. Modelo (%)": round(m["prob_modelo"] * 100, 1),
+                    "Cuota Justa": m["cuota_justa"] if m["cuota_justa"] is not None else "—",
                     "Cuota": round(m["cuota"], 2),
                     "+EV (%)": round(m["ev_pct"], 2),
                     "Kelly (%)": round(m["kelly_pct"], 2),
@@ -624,7 +636,9 @@ with tab1:
             "Mercado": m["mercado"],
             "Prob. Modelo (%)": round(m["prob_modelo"] * 100, 1),
             "Prob. Implícita (%)": round(m["prob_implicita"] * 100, 1),
+            "Cuota Justa": m["cuota_justa"] if m["cuota_justa"] is not None else "—",
             "Cuota": round(m["cuota"], 2),
+            "Edge vs Justa (%)": round(m["edge_justa_pct"], 2),
             "+EV (%)": round(m["ev_pct"], 2),
             "Kelly (%)": round(m["kelly_pct"], 2),
             "Stake ($)": m["stake"],
