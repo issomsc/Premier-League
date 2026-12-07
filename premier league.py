@@ -2,6 +2,7 @@ import hashlib
 import math
 import os
 import sqlite3
+import unicodedata
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -18,7 +19,7 @@ MATCHES_URL = "https://api.football-data.org/v4/competitions/PL/matches"
 DB_PATH = "pl_quant_edge_live.db"
 
 st.set_page_config(
-    page_title="PL Quant Edge | Live Premier League API Engine",
+    page_title="PL Quant Edge | 1X2 Live Engine",
     page_icon="⚽",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -153,7 +154,79 @@ def delete_bet_from_db(conn: sqlite3.Connection, bet_id: int) -> None:
 
 
 # ==============================================================================
-# 3. CONSULTA ESTRICTA A FOOTBALL-DATA API CON DIAGNÓSTICO COMPLETO
+# 3. CARGA Y EMPAREJAMIENTO DE CUOTAS 1X2 DESDE CSV
+# ==============================================================================
+def normalize_team_name(name: str) -> str:
+    text = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii")
+    text = text.lower().strip()
+    for token in ["fc", "afc", "&", "and", "united", "city", "albion", "wanderers", "hotspur"]:
+        text = text.replace(f" {token}", " ")
+    return " ".join(text.split())
+
+
+def apply_csv_odds_to_fixtures(fixtures: List[Dict[str, Any]], df_csv: pd.DataFrame) -> Tuple[List[Dict[str, Any]], int]:
+    """Actualiza cuotas 1X2 (home, draw, away) en fixtures a partir de un DataFrame CSV."""
+    col_map = {str(c).strip().lower(): c for c in df_csv.columns}
+
+    home_col = col_map.get("home_team") or col_map.get("home") or col_map.get("local")
+    away_col = col_map.get("away_team") or col_map.get("away") or col_map.get("visitante")
+
+    odd_1_col = col_map.get("home") or col_map.get("home_odds") or col_map.get("1") or col_map.get("odds_1")
+    odd_x_col = col_map.get("draw") or col_map.get("draw_odds") or col_map.get("x") or col_map.get("odds_x")
+    odd_2_col = col_map.get("away") or col_map.get("away_odds") or col_map.get("2") or col_map.get("odds_2")
+
+    if not all([home_col, away_col, odd_1_col, odd_x_col, odd_2_col]):
+        raise ValueError(
+            "El CSV debe incluir columnas para equipos (home_team, away_team) y cuotas 1X2 (home, draw, away)."
+        )
+
+    csv_lookup: Dict[Tuple[str, str], Dict[str, float]] = {}
+    for _, row in df_csv.iterrows():
+        h_norm = normalize_team_name(str(row[home_col]))
+        a_norm = normalize_team_name(str(row[away_col]))
+        if not h_norm or not a_norm:
+            continue
+        try:
+            o1 = float(row[odd_1_col])
+            ox = float(row[odd_x_col])
+            o2 = float(row[odd_2_col])
+        except (TypeError, ValueError):
+            continue
+
+        if o1 > 1.0 and ox > 1.0 and o2 > 1.0:
+            csv_lookup[(h_norm, a_norm)] = {"home": o1, "draw": ox, "away": o2}
+
+    matched_count = 0
+    updated_fixtures: List[Dict[str, Any]] = []
+    for fx in fixtures:
+        fx_copy = {**fx, "odds": {**fx["odds"]}}
+        key = (normalize_team_name(fx["home"]), normalize_team_name(fx["away"]))
+        if key in csv_lookup:
+            fx_copy["odds"]["home"] = csv_lookup[key]["home"]
+            fx_copy["odds"]["draw"] = csv_lookup[key]["draw"]
+            fx_copy["odds"]["away"] = csv_lookup[key]["away"]
+            matched_count += 1
+        updated_fixtures.append(fx_copy)
+
+    return updated_fixtures, matched_count
+
+
+def build_csv_template(fixtures: List[Dict[str, Any]]) -> bytes:
+    rows = [
+        {
+            "home_team": fx["home"],
+            "away_team": fx["away"],
+            "home": fx["odds"]["home"],
+            "draw": fx["odds"]["draw"],
+            "away": fx["odds"]["away"],
+        }
+        for fx in fixtures
+    ]
+    return pd.DataFrame(rows).to_csv(index=False).encode("utf-8")
+
+
+# ==============================================================================
+# 4. CONSULTA ESTRICTA A FOOTBALL-DATA API CON DIAGNÓSTICO COMPLETO
 # ==============================================================================
 def _parse_http_error(resp: requests.Response, endpoint_name: str) -> Tuple[str, str]:
     code = resp.status_code
@@ -293,10 +366,6 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
                     "home": 2.15,
                     "draw": 3.50,
                     "away": 3.20,
-                    "btts_yes": 2.05,
-                    "over_25": 2.08,
-                    "home_btts": 4.10,
-                    "corners_over_105": 2.10,
                 },
             }
         )
@@ -322,20 +391,19 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
 
 
 # ==============================================================================
-# 4. MOTOR MATEMÁTICO POISSON, CUOTA JUSTA, +EV (> 2.00) Y KELLY
+# 5. MOTOR MATEMÁTICO POISSON EXCLUSIVO 1X2, CUOTA JUSTA, +EV Y KELLY
 # ==============================================================================
 def poisson_pmf(k: int, lam: float) -> float:
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
 
 
 def calculate_fair_odds(prob: float, min_prob: float = 1e-4) -> Optional[float]:
-    """Calcula la cuota justa teórica (1 / p) a partir de la probabilidad del modelo."""
     if prob is None or prob < min_prob:
         return None
     return round(1.0 / prob, 2)
 
 
-def evaluate_fixture(
+def evaluate_fixture_1x2(
     teams: List[Dict[str, Any]],
     fixture: Dict[str, Any],
     home_advantage: float = 1.12,
@@ -369,7 +437,6 @@ def evaluate_fixture(
 
     max_g = 7
     p_home = p_draw = p_away = 0.0
-    p_btts_yes = p_over_25 = p_home_btts = 0.0
     score_probs: List[Tuple[str, float]] = []
 
     for i in range(max_g + 1):
@@ -386,32 +453,17 @@ def evaluate_fixture(
             else:
                 p_away += p_ij
 
-            if i > 0 and j > 0:
-                p_btts_yes += p_ij
-                if i > j:
-                    p_home_btts += p_ij
-
-            if (i + j) > 2:
-                p_over_25 += p_ij
-
-    exp_corners_total = max(7.5, (lambda_h + lambda_a) * 3.65)
-    p_corners_over_105 = 1.0 - sum(poisson_pmf(c, min(exp_corners_total, 18.0)) for c in range(11))
-
     score_probs.sort(key=lambda x: x[1], reverse=True)
 
     odds_map = fixture["odds"]
-    markets = [
+    markets_1x2 = [
         ("1X2", f"Gana Local ({home_t['short']})", p_home, float(odds_map["home"])),
         ("1X2", "Empate (X)", p_draw, float(odds_map["draw"])),
         ("1X2", f"Gana Visitante ({away_t['short']})", p_away, float(odds_map["away"])),
-        ("BTTS", "Ambos Anotan — Sí", p_btts_yes, float(odds_map["btts_yes"])),
-        ("GOLES", "Más de 2.5 Goles (Over 2.5)", p_over_25, float(odds_map["over_25"])),
-        ("COMBO", f"Gana {home_t['short']} + Ambos Anotan", p_home_btts, float(odds_map["home_btts"])),
-        ("CÓRNERS", "Más de 10.5 Córners", p_corners_over_105, float(odds_map["corners_over_105"])),
     ]
 
     evaluated_markets = []
-    for m_type, label, prob, odd in markets:
+    for m_type, label, prob, odd in markets_1x2:
         fair_odd = calculate_fair_odds(prob)
         ev = (prob * odd) - 1.0
         ev_pct = ev * 100.0
@@ -450,14 +502,13 @@ def evaluate_fixture(
         "away_team": away_t,
         "lambda_h": lambda_h,
         "lambda_a": lambda_a,
-        "exp_corners_total": exp_corners_total,
         "top_scores": score_probs[:5],
         "markets": evaluated_markets,
     }
 
 
 # ==============================================================================
-# 5. RESOLUCIÓN AUTOMÁTICA EN CADA EJECUCIÓN Y DIAGNÓSTICO DE ENTORNO
+# 6. RESOLUCIÓN AUTOMÁTICA EN CADA EJECUCIÓN Y DIAGNÓSTICO DE ENTORNO
 # ==============================================================================
 conn = init_ledger_db()
 resolved_token, token_source = resolve_api_key_with_source()
@@ -497,7 +548,7 @@ with st.sidebar:
 
     if ok:
         st.divider()
-        st.subheader("🎯 Filtros (> 2.00 & +EV)")
+        st.subheader("🎯 Filtros 1X2 (> 2.00 & +EV)")
         min_odds = st.slider("Cuota mínima", min_value=2.01, max_value=6.00, value=2.05, step=0.05)
         min_ev_pct = st.slider("Valor Esperado mínimo (+EV %)", min_value=0.0, max_value=30.0, value=3.0, step=0.5)
         bankroll = st.number_input("Bankroll ($)", min_value=50.0, max_value=1000000.0, value=1000.0, step=50.0)
@@ -510,9 +561,9 @@ with st.sidebar:
 
 
 # ==============================================================================
-# 6. BLOQUEO TOTAL SI NO HAY CONEXIÓN EXITOSA CON LA API
+# 7. BLOQUEO TOTAL SI NO HAY CONEXIÓN EXITOSA CON LA API
 # ==============================================================================
-st.title("⚽ PL Quant Edge — Premier League Live Engine")
+st.title("⚽ PL Quant Edge — Mercado 1X2 Live Engine")
 
 if not ok:
     st.error(f"**{code_str}:** {detail}")
@@ -521,18 +572,42 @@ if not ok:
 
 
 # ==============================================================================
-# 7. CONTENIDO ÚNICAMENTE CUANDO HAY CONEXIÓN ACTIVA (HTTP 200)
+# 8. CARGA DE CSV DE CUOTAS 1X2 Y CONTENIDO PRINCIPAL (HTTP 200)
 # ==============================================================================
 teams = st.session_state.live_payload["teams"]
-fixtures = st.session_state.live_payload["fixtures"]
+base_fixtures = st.session_state.live_payload["fixtures"]
 season_label = st.session_state.live_payload["season"]
 
 st.success(f"**{code_str}:** {detail}")
 
+with st.expander("📤 Cargar Cuotas 1X2 desde CSV", expanded=True):
+    c_up, c_tpl = st.columns([2.5, 1])
+    uploaded_csv = c_up.file_uploader(
+        "Sube tu archivo CSV con cuotas 1X2 (columnas: home_team, away_team, home, draw, away)",
+        type=["csv"],
+        key="csv_1x2_uploader",
+    )
+    c_tpl.download_button(
+        "📄 Descargar Plantilla CSV",
+        data=build_csv_template(base_fixtures),
+        file_name="plantilla_cuotas_1x2_pl.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    fixtures = base_fixtures
+    if uploaded_csv is not None:
+        try:
+            df_uploaded = pd.read_csv(uploaded_csv)
+            fixtures, matched = apply_csv_odds_to_fixtures(base_fixtures, df_uploaded)
+            st.success(f"CSV aplicado: {matched} de {len(base_fixtures)} partidos actualizados con cuotas 1X2.")
+        except Exception as exc:
+            st.error(f"Error al procesar el CSV: {exc}")
+
 evaluated_fixtures = [
     {
         "fixture": fx,
-        "analysis": evaluate_fixture(
+        "analysis": evaluate_fixture_1x2(
             teams=teams,
             fixture=fx,
             home_advantage=home_adv,
@@ -570,13 +645,13 @@ qualified_picks.sort(key=lambda x: (x["Prob. Modelo (%)"], x["+EV (%)"]), revers
 
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Partidos del Calendario", len(fixtures))
-m2.metric("Alertas > 2.00 & +EV", len(qualified_picks))
+m2.metric("Alertas 1X2 (> 2.00 & +EV)", len(qualified_picks))
 m3.metric("Mayor Probabilidad", f"{qualified_picks[0]['Prob. Modelo (%)']}%" if qualified_picks else "—")
 m4.metric("Stake Kelly Total", f"${sum(p['Stake ($)'] for p in qualified_picks):,.2f}")
 
 tab1, tab2, tab3 = st.tabs(
     [
-        "📊 Calendario & Pronósticos",
+        "📊 Calendario & Pronósticos 1X2",
         "🚨 Alertas & Bitácora",
         "📋 Clasificación Oficial API",
     ]
@@ -594,21 +669,15 @@ with tab1:
 
     st.info(f"📰 {cur_fx['news_note']}")
 
-    with st.expander("✏️ Ajustar cuotas del bookmaker y noticias para este partido"):
+    with st.expander("✏️ Ajustar cuotas 1X2 y noticias para este partido"):
         c_n1, c_n2 = st.columns(2)
         new_nh = c_n1.number_input("Multiplicador noticias Local", min_value=0.70, max_value=1.30, value=float(cur_fx["news_home"]), step=0.01)
         new_na = c_n2.number_input("Multiplicador noticias Visitante", min_value=0.70, max_value=1.30, value=float(cur_fx["news_away"]), step=0.01)
 
-        o1, o2, o3, o4 = st.columns(4)
+        o1, o2, o3 = st.columns(3)
         o_home = o1.number_input("Cuota Local (1)", min_value=1.05, max_value=25.0, value=float(cur_fx["odds"]["home"]), step=0.05)
         o_draw = o2.number_input("Cuota Empate (X)", min_value=1.05, max_value=25.0, value=float(cur_fx["odds"]["draw"]), step=0.05)
         o_away = o3.number_input("Cuota Visitante (2)", min_value=1.05, max_value=25.0, value=float(cur_fx["odds"]["away"]), step=0.05)
-        o_btts = o4.number_input("Cuota BTTS Sí", min_value=1.05, max_value=25.0, value=float(cur_fx["odds"]["btts_yes"]), step=0.05)
-
-        o5, o6, o7 = st.columns(3)
-        o_o25 = o5.number_input("Cuota Over 2.5", min_value=1.05, max_value=25.0, value=float(cur_fx["odds"]["over_25"]), step=0.05)
-        o_hbtts = o6.number_input("Cuota Local + BTTS", min_value=1.05, max_value=30.0, value=float(cur_fx["odds"]["home_btts"]), step=0.05)
-        o_corn = o7.number_input("Cuota Córners Over 10.5", min_value=1.05, max_value=25.0, value=float(cur_fx["odds"]["corners_over_105"]), step=0.05)
 
         if st.button("Guardar cambios del partido"):
             st.session_state.live_payload["fixtures"][sel_idx]["news_home"] = new_nh
@@ -617,18 +686,13 @@ with tab1:
                 "home": o_home,
                 "draw": o_draw,
                 "away": o_away,
-                "btts_yes": o_btts,
-                "over_25": o_o25,
-                "home_btts": o_hbtts,
-                "corners_over_105": o_corn,
             }
             st.rerun()
 
-    k1, k2, k3, k4 = st.columns(4)
+    k1, k2, k3 = st.columns(3)
     k1.metric("xG Local (λH)", f"{cur_an['lambda_h']:.2f}")
     k2.metric("xG Visitante (λA)", f"{cur_an['lambda_a']:.2f}")
-    k3.metric("Goles Esperados", f"{cur_an['lambda_h'] + cur_an['lambda_a']:.2f}")
-    k4.metric("Córners Esperados", f"{cur_an['exp_corners_total']:.1f}")
+    k3.metric("Goles Esperados Totales", f"{cur_an['lambda_h'] + cur_an['lambda_a']:.2f}")
 
     market_rows = [
         {
@@ -654,25 +718,25 @@ with tab1:
     st.bar_chart(score_df.set_index("Marcador")["Probabilidad (%)"])
 
 with tab2:
-    st.subheader("🚨 Alertas con Cuota > 2.00 y +EV")
+    st.subheader("🚨 Alertas 1X2 con Cuota > 2.00 y +EV")
     if qualified_picks:
         df_alerts = pd.DataFrame(qualified_picks)
         st.dataframe(df_alerts, use_container_width=True, hide_index=True)
         st.download_button(
-            "📥 Exportar Alertas (CSV)",
+            "📥 Exportar Alertas 1X2 (CSV)",
             data=df_alerts.to_csv(index=False).encode("utf-8"),
-            file_name="alertas_premier_league_live.csv",
+            file_name="alertas_1x2_premier_league_live.csv",
             mime="text/csv",
         )
     else:
-        st.info("No hay selecciones que cumplan los filtros actuales de cuota y +EV.")
+        st.info("No hay selecciones 1X2 que cumplan los filtros actuales de cuota y +EV.")
 
     st.divider()
     st.subheader("📒 Bitácora de Apuestas")
     with st.form("add_bet_form"):
         b1, b2, b3, b4 = st.columns(4)
         b_match = b1.text_input("Partido", value=f"{cur_fx['home']} vs {cur_fx['away']}")
-        b_sel = b2.text_input("Selección", value=qualified_picks[0]["Selección"] if qualified_picks else "Gana Local")
+        b_sel = b2.text_input("Selección 1X2", value=qualified_picks[0]["Selección"] if qualified_picks else "Gana Local")
         b_odds = b3.number_input("Cuota", min_value=1.01, max_value=100.0, value=2.15, step=0.05)
         b_stake = b4.number_input("Stake ($)", min_value=0.01, max_value=100000.0, value=25.0, step=5.0)
         if st.form_submit_button("Registrar Apuesta"):
