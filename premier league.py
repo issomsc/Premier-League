@@ -523,6 +523,28 @@ if ok:
 else:
     st.session_state.live_payload = {}
 
+if "draft_bet" not in st.session_state:
+    st.session_state.draft_bet = None
+if "jump_to_ledger" not in st.session_state:
+    st.session_state.jump_to_ledger = False
+
+
+def stage_bet_for_ledger(pick: Dict[str, Any]) -> None:
+    """Carga un pick de alertas en el borrador de la bitácora y sincroniza los inputs."""
+    stake_val = float(pick["Stake ($)"]) if float(pick["Stake ($)"]) > 0 else 25.0
+    odds_val = max(1.01, min(100.0, float(pick["Cuota"])))
+    st.session_state.draft_bet = {
+        "match": str(pick["Partido"]),
+        "selection": f"{pick['Mercado']} · {pick['Selección']}",
+        "odds": odds_val,
+        "stake": stake_val,
+    }
+    st.session_state["add_bet_match"] = str(pick["Partido"])
+    st.session_state["add_bet_sel"] = f"{pick['Mercado']} · {pick['Selección']}"
+    st.session_state["add_bet_odds"] = odds_val
+    st.session_state["add_bet_stake"] = stake_val
+    st.session_state.jump_to_ledger = True
+
 
 with st.sidebar:
     st.title("🔌 Conexión API")
@@ -649,15 +671,27 @@ m2.metric("Alertas 1X2 (> 2.00 & +EV)", len(qualified_picks))
 m3.metric("Mayor Probabilidad", f"{qualified_picks[0]['Prob. Modelo (%)']}%" if qualified_picks else "—")
 m4.metric("Stake Kelly Total", f"${sum(p['Stake ($)'] for p in qualified_picks):,.2f}")
 
-tab1, tab2, tab3 = st.tabs(
-    [
-        "📊 Calendario & Pronósticos 1X2",
-        "🚨 Alertas & Bitácora",
-        "📋 Clasificación Oficial API",
-    ]
+section_options = [
+    "📊 Calendario & Pronósticos 1X2",
+    "🚨 Alertas & Bitácora",
+    "📋 Clasificación Oficial API",
+]
+if st.session_state.jump_to_ledger:
+    st.session_state["active_section"] = "🚨 Alertas & Bitácora"
+    st.session_state.jump_to_ledger = False
+
+if "active_section" not in st.session_state:
+    st.session_state["active_section"] = section_options[0]
+
+active_section = st.radio(
+    "Sección activa",
+    options=section_options,
+    horizontal=True,
+    key="active_section",
+    label_visibility="collapsed",
 )
 
-with tab1:
+if active_section == "📊 Calendario & Pronósticos 1X2":
     fixture_labels = [
         f"J{x['fixture']['matchday']} · {x['fixture']['home']} vs {x['fixture']['away']} ({x['fixture']['kickoff']})"
         for x in evaluated_fixtures
@@ -717,11 +751,23 @@ with tab1:
     )
     st.bar_chart(score_df.set_index("Marcador")["Probabilidad (%)"])
 
-with tab2:
+elif active_section == "🚨 Alertas & Bitácora":
     st.subheader("🚨 Alertas 1X2 con Cuota > 2.00 y +EV")
     if qualified_picks:
         df_alerts = pd.DataFrame(qualified_picks)
         st.dataframe(df_alerts, use_container_width=True, hide_index=True)
+
+        st.markdown("**Enviar alerta seleccionada automáticamente al formulario de bitácora:**")
+        for idx_p, pick in enumerate(qualified_picks):
+            c_info, c_btn = st.columns([4, 1.3])
+            c_info.write(
+                f"**{pick['Partido']}** · {pick['Selección']} · Cuota `{pick['Cuota']}` · "
+                f"+EV `{pick['+EV (%)']}%` · Stake Kelly `${pick['Stake ($)']:.2f}`"
+            )
+            if c_btn.button("📌 Cargar en Bitácora", key=f"stage_pick_{idx_p}", use_container_width=True):
+                stage_bet_for_ledger(pick)
+                st.rerun()
+
         st.download_button(
             "📥 Exportar Alertas 1X2 (CSV)",
             data=df_alerts.to_csv(index=False).encode("utf-8"),
@@ -733,12 +779,47 @@ with tab2:
 
     st.divider()
     st.subheader("📒 Bitácora de Apuestas")
+
+    default_match = f"{fixtures[0]['home']} vs {fixtures[0]['away']}" if fixtures else "Premier League"
+    default_sel = "1X2 · Gana Local"
+    default_odds = 2.15
+    default_stake = 25.0
+
+    if st.session_state.draft_bet:
+        st.success(
+            f"Datos cargados desde alerta: **{st.session_state.draft_bet['match']}** — "
+            f"**{st.session_state.draft_bet['selection']}** (@ {st.session_state.draft_bet['odds']}, "
+            f"Stake ${st.session_state.draft_bet['stake']:.2f})"
+        )
+
     with st.form("add_bet_form"):
         b1, b2, b3, b4 = st.columns(4)
-        b_match = b1.text_input("Partido", value=f"{cur_fx['home']} vs {cur_fx['away']}")
-        b_sel = b2.text_input("Selección 1X2", value=qualified_picks[0]["Selección"] if qualified_picks else "Gana Local")
-        b_odds = b3.number_input("Cuota", min_value=1.01, max_value=100.0, value=2.15, step=0.05)
-        b_stake = b4.number_input("Stake ($)", min_value=0.01, max_value=100000.0, value=25.0, step=5.0)
+        b_match = b1.text_input(
+            "Partido",
+            value=st.session_state.get("add_bet_match", default_match),
+            key="add_bet_match",
+        )
+        b_sel = b2.text_input(
+            "Selección 1X2",
+            value=st.session_state.get("add_bet_sel", default_sel),
+            key="add_bet_sel",
+        )
+        b_odds = b3.number_input(
+            "Cuota",
+            min_value=1.01,
+            max_value=100.0,
+            value=float(st.session_state.get("add_bet_odds", default_odds)),
+            step=0.05,
+            key="add_bet_odds",
+        )
+        b_stake = b4.number_input(
+            "Stake ($)",
+            min_value=0.01,
+            max_value=100000.0,
+            value=float(st.session_state.get("add_bet_stake", default_stake)),
+            step=5.0,
+            key="add_bet_stake",
+        )
         if st.form_submit_button("Registrar Apuesta"):
             user_hash = hash_identifier(resolved_token)
             conn.execute(
@@ -749,6 +830,7 @@ with tab2:
                 (user_hash, b_match.strip(), b_sel.strip(), float(b_odds), float(b_stake), datetime.utcnow().isoformat(timespec="seconds")),
             )
             conn.commit()
+            st.session_state.draft_bet = None
             st.rerun()
 
     ledger_df = pd.read_sql_query(
@@ -803,7 +885,7 @@ with tab2:
                 delete_bet_from_db(conn, sel_bet)
                 st.rerun()
 
-with tab3:
+else:
     st.subheader(f"📋 Clasificación Premier League ({season_label})")
     avg_gf = max(sum(t["gf"] for t in teams) / max(sum(t["p"] for t in teams), 1), 0.8)
     standings_rows = []
