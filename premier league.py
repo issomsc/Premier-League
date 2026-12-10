@@ -1,4 +1,5 @@
 import hashlib
+import itertools
 import math
 import os
 import sqlite3
@@ -391,7 +392,7 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
 
 
 # ==============================================================================
-# 5. MOTOR MATEMÁTICO POISSON EXCLUSIVO 1X2, CUOTA JUSTA, +EV Y KELLY
+# 5. MOTOR MATEMÁTICO POISSON EXCLUSIVO 1X2, CUOTA JUSTA, +EV, KELLY Y PARLAYS
 # ==============================================================================
 def poisson_pmf(k: int, lam: float) -> float:
     return math.exp(-lam) * (lam ** k) / math.factorial(k)
@@ -507,6 +508,90 @@ def evaluate_fixture_1x2(
     }
 
 
+def build_combo_picks(
+    evaluated_fixtures: List[Dict[str, Any]],
+    combo_size: int,
+    bankroll: float = 1000.0,
+    kelly_fraction: float = 0.25,
+    only_ev_positive: bool = False,
+    limit: int = 8,
+) -> List[Dict[str, Any]]:
+    """Genera combinadas de 2 o 3 selecciones de distintos partidos con probabilidad conjunta."""
+    leg_pool: List[Dict[str, Any]] = []
+    for item in evaluated_fixtures:
+        fx = item["fixture"]
+        match_label = f"{fx['home']} vs {fx['away']}"
+        best_leg = None
+        for m in item["analysis"]["markets"]:
+            if only_ev_positive and m["ev_pct"] <= 0:
+                continue
+            cand = {
+                "fixture_id": fx["id"],
+                "partido": match_label,
+                "seleccion": m["seleccion"],
+                "prob": float(m["prob_modelo"]),
+                "cuota": float(m["cuota"]),
+                "ev_pct": float(m["ev_pct"]),
+                "cumple": bool(m["cumple"]),
+            }
+            if best_leg is None or (cand["cumple"], cand["ev_pct"], cand["prob"]) > (
+                best_leg["cumple"],
+                best_leg["ev_pct"],
+                best_leg["prob"],
+            ):
+                best_leg = cand
+        if best_leg is not None:
+            leg_pool.append(best_leg)
+
+    if len(leg_pool) < combo_size:
+        return []
+
+    combos: List[Dict[str, Any]] = []
+    for group in itertools.combinations(leg_pool, combo_size):
+        joint_prob = 1.0
+        combo_odds = 1.0
+        for g in group:
+            joint_prob *= g["prob"]
+            combo_odds *= g["cuota"]
+
+        fair_combo_odds = calculate_fair_odds(joint_prob)
+        ev = (joint_prob * combo_odds) - 1.0
+        ev_pct = ev * 100.0
+
+        if only_ev_positive and ev <= 0:
+            continue
+
+        if combo_odds > 1.0 and ev > 0:
+            raw_kelly = ev / (combo_odds - 1.0)
+            adj_kelly = max(0.0, raw_kelly * kelly_fraction)
+        else:
+            adj_kelly = 0.0
+
+        stake_amt = round(bankroll * adj_kelly, 2)
+        summary_matches = " | ".join(f"{g['partido']}: {g['seleccion']} (@{g['cuota']:.2f})" for g in group)
+        short_legs = " + ".join(f"{g['partido'].split(' vs ')[0][:8]}/{g['partido'].split(' vs ')[-1][:8]} ({g['seleccion'].split(' ')[0]})" for g in group)
+
+        combos.append(
+            {
+                "Tipo": f"Combinada {combo_size}x",
+                "Partidos y Selecciones": summary_matches,
+                "Etiqueta Corta": short_legs,
+                "Prob. Conjunta (%)": round(joint_prob * 100.0, 2),
+                "Cuota Justa": fair_combo_odds if fair_combo_odds is not None else "—",
+                "Cuota Total": round(combo_odds, 2),
+                "+EV (%)": round(ev_pct, 2),
+                "Kelly (%)": round(adj_kelly * 100.0, 2),
+                "Stake ($)": stake_amt,
+                "_raw_stake": stake_amt,
+                "_raw_odds": round(combo_odds, 2),
+                "_raw_summary": summary_matches,
+            }
+        )
+
+    combos.sort(key=lambda x: (x["+EV (%)"], x["Prob. Conjunta (%)"]), reverse=True)
+    return combos[:limit]
+
+
 # ==============================================================================
 # 6. RESOLUCIÓN AUTOMÁTICA EN CADA EJECUCIÓN Y DIAGNÓSTICO DE ENTORNO
 # ==============================================================================
@@ -530,17 +615,26 @@ if "jump_to_ledger" not in st.session_state:
 
 
 def stage_bet_for_ledger(pick: Dict[str, Any]) -> None:
-    """Carga un pick de alertas en el borrador de la bitácora y sincroniza los inputs."""
-    stake_val = float(pick["Stake ($)"]) if float(pick["Stake ($)"]) > 0 else 25.0
-    odds_val = max(1.01, min(100.0, float(pick["Cuota"])))
+    """Carga un pick simple o combinado en el borrador de la bitácora y sincroniza los inputs."""
+    if "Partidos y Selecciones" in pick:
+        match_str = f"{pick['Tipo']} · {pick['Etiqueta Corta']}"
+        sel_str = str(pick["Partidos y Selecciones"])
+        odds_val = max(1.01, min(100.0, float(pick["_raw_odds"])))
+        stake_val = float(pick["_raw_stake"]) if float(pick["_raw_stake"]) > 0 else 15.0
+    else:
+        match_str = str(pick["Partido"])
+        sel_str = f"{pick['Mercado']} · {pick['Selección']}"
+        odds_val = max(1.01, min(100.0, float(pick["Cuota"])))
+        stake_val = float(pick["Stake ($)"]) if float(pick["Stake ($)"]) > 0 else 25.0
+
     st.session_state.draft_bet = {
-        "match": str(pick["Partido"]),
-        "selection": f"{pick['Mercado']} · {pick['Selección']}",
+        "match": match_str,
+        "selection": sel_str,
         "odds": odds_val,
         "stake": stake_val,
     }
-    st.session_state["add_bet_match"] = str(pick["Partido"])
-    st.session_state["add_bet_sel"] = f"{pick['Mercado']} · {pick['Selección']}"
+    st.session_state["add_bet_match"] = match_str
+    st.session_state["add_bet_sel"] = sel_str
     st.session_state["add_bet_odds"] = odds_val
     st.session_state["add_bet_stake"] = stake_val
     st.session_state.jump_to_ledger = True
@@ -665,10 +759,27 @@ for item in evaluated_fixtures:
 
 qualified_picks.sort(key=lambda x: (x["Prob. Modelo (%)"], x["+EV (%)"]), reverse=True)
 
+combos_2x = build_combo_picks(
+    evaluated_fixtures=evaluated_fixtures,
+    combo_size=2,
+    bankroll=bankroll,
+    kelly_fraction=kelly_fraction,
+    only_ev_positive=False,
+    limit=6,
+)
+combos_3x = build_combo_picks(
+    evaluated_fixtures=evaluated_fixtures,
+    combo_size=3,
+    bankroll=bankroll,
+    kelly_fraction=kelly_fraction,
+    only_ev_positive=False,
+    limit=6,
+)
+
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("Partidos del Calendario", len(fixtures))
 m2.metric("Alertas 1X2 (> 2.00 & +EV)", len(qualified_picks))
-m3.metric("Mayor Probabilidad", f"{qualified_picks[0]['Prob. Modelo (%)']}%" if qualified_picks else "—")
+m3.metric("Combinadas 2x / 3x", f"{len(combos_2x)} / {len(combos_3x)}")
 m4.metric("Stake Kelly Total", f"${sum(p['Stake ($)'] for p in qualified_picks):,.2f}")
 
 section_options = [
@@ -757,7 +868,7 @@ elif active_section == "🚨 Alertas & Bitácora":
         df_alerts = pd.DataFrame(qualified_picks)
         st.dataframe(df_alerts, use_container_width=True, hide_index=True)
 
-        st.markdown("**Enviar alerta seleccionada automáticamente al formulario de bitácora:**")
+        st.markdown("**Enviar alerta simple a la bitácora:**")
         for idx_p, pick in enumerate(qualified_picks):
             c_info, c_btn = st.columns([4, 1.3])
             c_info.write(
@@ -778,6 +889,72 @@ elif active_section == "🚨 Alertas & Bitácora":
         st.info("No hay selecciones 1X2 que cumplan los filtros actuales de cuota y +EV.")
 
     st.divider()
+    st.subheader("🎰 Combinadas 1X2 (2 y 3 Selecciones)")
+    st.caption(
+        "Probabilidad conjunta calculada como producto de probabilidades del modelo ($p_1 \\times p_2$ o $p_1 \\times p_2 \\times p_3$)."
+    )
+
+    tab_c2, tab_c3 = st.tabs(["✌️ Combinadas de 2 (2x)", "🤟 Combinadas de 3 (3x)"])
+
+    with tab_c2:
+        if combos_2x:
+            df_c2 = pd.DataFrame(
+                [
+                    {
+                        "Combinación": c["Partidos y Selecciones"],
+                        "Prob. Conjunta (%)": c["Prob. Conjunta (%)"],
+                        "Cuota Justa": c["Cuota Justa"],
+                        "Cuota Total": c["Cuota Total"],
+                        "+EV (%)": c["+EV (%)"],
+                        "Kelly (%)": c["Kelly (%)"],
+                        "Stake ($)": c["Stake ($)"],
+                    }
+                    for c in combos_2x
+                ]
+            )
+            st.dataframe(df_c2, use_container_width=True, hide_index=True)
+            for idx_c2, cb in enumerate(combos_2x):
+                cc_info, cc_btn = st.columns([4.2, 1.3])
+                cc_info.write(
+                    f"**2x ({cb['Prob. Conjunta (%)']}% prob. · @{cb['Cuota Total']} · +EV {cb['+EV (%)']}%):** "
+                    f"{cb['Partidos y Selecciones']}"
+                )
+                if cc_btn.button("📌 A Bitácora", key=f"stage_c2_{idx_c2}", use_container_width=True):
+                    stage_bet_for_ledger(cb)
+                    st.rerun()
+        else:
+            st.info("Se necesitan al menos 2 partidos con selecciones 1X2 para formar combinadas 2x.")
+
+    with tab_c3:
+        if combos_3x:
+            df_c3 = pd.DataFrame(
+                [
+                    {
+                        "Combinación": c["Partidos y Selecciones"],
+                        "Prob. Conjunta (%)": c["Prob. Conjunta (%)"],
+                        "Cuota Justa": c["Cuota Justa"],
+                        "Cuota Total": c["Cuota Total"],
+                        "+EV (%)": c["+EV (%)"],
+                        "Kelly (%)": c["Kelly (%)"],
+                        "Stake ($)": c["Stake ($)"],
+                    }
+                    for c in combos_3x
+                ]
+            )
+            st.dataframe(df_c3, use_container_width=True, hide_index=True)
+            for idx_c3, cb in enumerate(combos_3x):
+                cc_info, cc_btn = st.columns([4.2, 1.3])
+                cc_info.write(
+                    f"**3x ({cb['Prob. Conjunta (%)']}% prob. · @{cb['Cuota Total']} · +EV {cb['+EV (%)']}%):** "
+                    f"{cb['Partidos y Selecciones']}"
+                )
+                if cc_btn.button("📌 A Bitácora", key=f"stage_c3_{idx_c3}", use_container_width=True):
+                    stage_bet_for_ledger(cb)
+                    st.rerun()
+        else:
+            st.info("Se necesitan al menos 3 partidos con selecciones 1X2 para formar combinadas 3x.")
+
+    st.divider()
     st.subheader("📒 Bitácora de Apuestas")
 
     default_match = f"{fixtures[0]['home']} vs {fixtures[0]['away']}" if fixtures else "Premier League"
@@ -787,7 +964,7 @@ elif active_section == "🚨 Alertas & Bitácora":
 
     if st.session_state.draft_bet:
         st.success(
-            f"Datos cargados desde alerta: **{st.session_state.draft_bet['match']}** — "
+            f"Datos cargados en formulario: **{st.session_state.draft_bet['match']}** — "
             f"**{st.session_state.draft_bet['selection']}** (@ {st.session_state.draft_bet['odds']}, "
             f"Stake ${st.session_state.draft_bet['stake']:.2f})"
         )
@@ -795,12 +972,12 @@ elif active_section == "🚨 Alertas & Bitácora":
     with st.form("add_bet_form"):
         b1, b2, b3, b4 = st.columns(4)
         b_match = b1.text_input(
-            "Partido",
+            "Partido / Combinada",
             value=st.session_state.get("add_bet_match", default_match),
             key="add_bet_match",
         )
         b_sel = b2.text_input(
-            "Selección 1X2",
+            "Selección 1X2 / Detalle",
             value=st.session_state.get("add_bet_sel", default_sel),
             key="add_bet_sel",
         )
