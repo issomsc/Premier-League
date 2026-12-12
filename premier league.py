@@ -12,15 +12,25 @@ import requests
 import streamlit as st
 
 # ==============================================================================
-# 1. CONFIGURACIÓN INICIAL Y RESOLUCIÓN DE CREDENCIALES
+# 1. CONFIGURACIÓN INICIAL, COMPETICIONES Y RESOLUCIÓN DE CREDENCIALES
 # ==============================================================================
 DEFAULT_API_KEY = "e801ac05dfda4012aab8e4ff161d8502"
-STANDINGS_URL = "https://api.football-data.org/v4/competitions/PL/standings"
-MATCHES_URL = "https://api.football-data.org/v4/competitions/PL/matches"
+BASE_API_URL = "https://api.football-data.org/v4"
 DB_PATH = "pl_quant_edge_live.db"
 
+COMPETICIONES: Dict[str, str] = {
+    "Premier League": "PL",
+    "La Liga (España)": "PD",
+    "Serie A (Italia)": "SA",
+    "Bundesliga (Alemania)": "BL1",
+    "Ligue 1 (Francia)": "FL1",
+    "Champions League": "CL",
+}
+
+ESTADOS_POR_JUGAR = {"SCHEDULED", "TIMED", "IN_PLAY", "PAUSED"}
+
 st.set_page_config(
-    page_title="PL Quant Edge | 1X2 Live Engine",
+    page_title="Quant Edge | 1X2 Multi-League Engine",
     page_icon="⚽",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -160,8 +170,25 @@ def delete_bet_from_db(conn: sqlite3.Connection, bet_id: int) -> None:
 def normalize_team_name(name: str) -> str:
     text = unicodedata.normalize("NFKD", str(name or "")).encode("ascii", "ignore").decode("ascii")
     text = text.lower().strip()
-    for token in ["fc", "afc", "&", "and", "united", "city", "albion", "wanderers", "hotspur"]:
-        text = text.replace(f" {token}", " ")
+    for token in [
+        "fc",
+        "afc",
+        "cf",
+        "ac",
+        "as",
+        "ssc",
+        "rc",
+        "1.",
+        "&",
+        "and",
+        "united",
+        "city",
+        "albion",
+        "wanderers",
+        "hotspur",
+        "saint-germain",
+    ]:
+        text = text.replace(f" {token}", " ").replace(f"{token} ", " ")
     return " ".join(text.split())
 
 
@@ -215,6 +242,8 @@ def apply_csv_odds_to_fixtures(fixtures: List[Dict[str, Any]], df_csv: pd.DataFr
 def build_csv_template(fixtures: List[Dict[str, Any]]) -> bytes:
     rows = [
         {
+            "competition": fx.get("competition_code", ""),
+            "matchday": fx.get("matchday", ""),
             "home_team": fx["home"],
             "away_team": fx["away"],
             "home": fx["odds"]["home"],
@@ -227,7 +256,7 @@ def build_csv_template(fixtures: List[Dict[str, Any]]) -> bytes:
 
 
 # ==============================================================================
-# 4. CONSULTA ESTRICTA A FOOTBALL-DATA API CON DIAGNÓSTICO COMPLETO
+# 4. CONSULTA ESTRICTA A FOOTBALL-DATA API (MULTI-LIGA + JORNADA POR JUGAR)
 # ==============================================================================
 def _parse_http_error(resp: requests.Response, endpoint_name: str) -> Tuple[str, str]:
     code = resp.status_code
@@ -253,35 +282,30 @@ def _parse_http_error(resp: requests.Response, endpoint_name: str) -> Tuple[str,
     return f"HTTP {code}", base_msg
 
 
-def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
-    clean_key = (api_key or "").strip()
-    if not clean_key:
-        return (
-            False,
-            "SIN API KEY",
-            "Configura FOOTBALL_DATA_API_KEY en .streamlit/secrets.toml, en el entorno o en DEFAULT_API_KEY.",
-            {},
-        )
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_competition_request(api_key: str, comp_code: str) -> Tuple[bool, str, str, Dict[str, Any]]:
+    standings_url = f"{BASE_API_URL}/competitions/{comp_code}/standings"
+    matches_url = f"{BASE_API_URL}/competitions/{comp_code}/matches"
 
     headers = {
-        "X-Auth-Token": clean_key,
+        "X-Auth-Token": api_key,
         "Accept": "application/json",
     }
     session = requests.Session()
 
     try:
-        r_standings = session.get(STANDINGS_URL, headers=headers, timeout=15)
+        r_standings = session.get(standings_url, headers=headers, timeout=15)
     except requests.exceptions.SSLError as exc:
-        return False, "ERROR SSL / CERTIFICADO", f"Fallo TLS/SSL en {STANDINGS_URL}: {exc}", {}
+        return False, "ERROR SSL / CERTIFICADO", f"Fallo TLS/SSL en {standings_url}: {exc}", {}
     except requests.exceptions.ConnectionError as exc:
-        return False, "ERROR DE RED / CONEXIÓN", f"No se pudo conectar a {STANDINGS_URL}: {exc}", {}
+        return False, "ERROR DE RED / CONEXIÓN", f"No se pudo conectar a {standings_url}: {exc}", {}
     except requests.exceptions.Timeout:
-        return False, "TIMEOUT DE RED", f"Tiempo de espera agotado (15s) en {STANDINGS_URL}.", {}
+        return False, "TIMEOUT DE RED", f"Tiempo de espera agotado (15s) en {standings_url}.", {}
     except requests.exceptions.RequestException as exc:
         return False, "ERROR DE PETICIÓN", f"Error inesperado en /standings: {exc}", {}
 
     if r_standings.status_code != 200:
-        code_str, detail = _parse_http_error(r_standings, "STANDINGS")
+        code_str, detail = _parse_http_error(r_standings, f"STANDINGS {comp_code}")
         return False, code_str, detail, {}
 
     try:
@@ -289,50 +313,56 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
     except ValueError as exc:
         return False, "JSON INVÁLIDO", f"Error al decodificar JSON de /standings: {exc}", {}
 
-    total_table = []
-    for grp in standings_json.get("standings", []):
-        if grp.get("type") == "TOTAL":
-            total_table = grp.get("table", [])
-            break
-    if not total_table and standings_json.get("standings"):
-        total_table = standings_json["standings"][0].get("table", [])
-
-    if not total_table:
-        return False, "TABLA VACÍA", "La API respondió HTTP 200 pero sin filas en la clasificación.", {}
-
     teams: List[Dict[str, Any]] = []
-    for row in total_table:
-        t_info = row.get("team") or {}
-        name = t_info.get("name", "Equipo")
-        short = (t_info.get("tla") or name[:3]).upper()
-        teams.append(
-            {
-                "api_id": int(t_info.get("id", 0)),
-                "name": name,
-                "short": short,
-                "p": int(row.get("playedGames", 0)),
-                "w": int(row.get("won", 0)),
-                "d": int(row.get("draw", 0)),
-                "l": int(row.get("lost", 0)),
-                "gf": int(row.get("goalsFor", 0)),
-                "ga": int(row.get("goalsAgainst", 0)),
-                "pts": int(row.get("points", 0)),
-            }
-        )
+    seen_team_ids = set()
+
+    for grp in standings_json.get("standings", []):
+        if grp.get("type") == "TOTAL" or len(standings_json.get("standings", [])) == 1:
+            for row in grp.get("table", []):
+                t_info = row.get("team") or {}
+                tid = int(t_info.get("id", 0))
+                if tid in seen_team_ids and tid != 0:
+                    continue
+                seen_team_ids.add(tid)
+                name = t_info.get("name", "Equipo")
+                short = (t_info.get("tla") or name[:3]).upper()
+                teams.append(
+                    {
+                        "api_id": tid,
+                        "name": name,
+                        "short": short,
+                        "p": int(row.get("playedGames", 0)),
+                        "w": int(row.get("won", 0)),
+                        "d": int(row.get("draw", 0)),
+                        "l": int(row.get("lost", 0)),
+                        "gf": int(row.get("goalsFor", 0)),
+                        "ga": int(row.get("goalsAgainst", 0)),
+                        "pts": int(row.get("points", 0)),
+                    }
+                )
+            if teams:
+                break
+
+    season_info = standings_json.get("season") or {}
+    current_matchday = season_info.get("currentMatchday")
+
+    matches_params: Dict[str, Any] = {}
+    if current_matchday is not None and comp_code != "CL":
+        matches_params["matchday"] = int(current_matchday)
 
     try:
-        r_matches = session.get(MATCHES_URL, headers=headers, timeout=15)
+        r_matches = session.get(matches_url, headers=headers, params=matches_params, timeout=15)
     except requests.exceptions.SSLError as exc:
-        return False, "ERROR SSL / CERTIFICADO", f"Fallo TLS/SSL en {MATCHES_URL}: {exc}", {}
+        return False, "ERROR SSL / CERTIFICADO", f"Fallo TLS/SSL en {matches_url}: {exc}", {}
     except requests.exceptions.ConnectionError as exc:
-        return False, "ERROR DE RED / CONEXIÓN", f"No se pudo conectar a {MATCHES_URL}: {exc}", {}
+        return False, "ERROR DE RED / CONEXIÓN", f"No se pudo conectar a {matches_url}: {exc}", {}
     except requests.exceptions.Timeout:
-        return False, "TIMEOUT DE RED", f"Tiempo de espera agotado (15s) en {MATCHES_URL}.", {}
+        return False, "TIMEOUT DE RED", f"Tiempo de espera agotado (15s) en {matches_url}.", {}
     except requests.exceptions.RequestException as exc:
         return False, "ERROR DE PETICIÓN", f"Error inesperado en /matches: {exc}", {}
 
     if r_matches.status_code != 200:
-        code_str, detail = _parse_http_error(r_matches, "MATCHES")
+        code_str, detail = _parse_http_error(r_matches, f"MATCHES {comp_code}")
         return False, code_str, detail, {}
 
     try:
@@ -341,28 +371,78 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
         return False, "JSON INVÁLIDO", f"Error al decodificar JSON de /matches: {exc}", {}
 
     raw_matches = matches_json.get("matches", [])
-    upcoming = [m for m in raw_matches if m.get("status") in ("SCHEDULED", "TIMED", "IN_PLAY", "PAUSED")]
-    selected_matches = upcoming if upcoming else raw_matches[-10:]
+
+    # Filtrar estrictamente partidos de la jornada por jugar (pendientes / en juego, sin finalizados)
+    pending_matches = [m for m in raw_matches if m.get("status") in ESTADOS_POR_JUGAR]
+
+    if current_matchday is not None:
+        md_pending = [m for m in pending_matches if m.get("matchday") == current_matchday]
+        if md_pending:
+            selected_matches = md_pending
+        else:
+            # Si ya no quedan pendientes en currentMatchday, tomar la siguiente jornada con partidos por jugar
+            future_mds = sorted(
+                {m.get("matchday") for m in pending_matches if isinstance(m.get("matchday"), int) and m.get("matchday") > current_matchday}
+            )
+            if future_mds:
+                next_md = future_mds[0]
+                current_matchday = next_md
+                selected_matches = [m for m in pending_matches if m.get("matchday") == next_md]
+            else:
+                selected_matches = pending_matches
+    else:
+        # En Champions League o competiciones sin currentMatchday, tomar la próxima jornada/etapa con partidos por jugar
+        pending_mds = sorted({m.get("matchday") for m in pending_matches if isinstance(m.get("matchday"), int)})
+        if pending_mds:
+            current_matchday = pending_mds[0]
+            selected_matches = [m for m in pending_matches if m.get("matchday") == current_matchday]
+        else:
+            selected_matches = pending_matches
+
+    # Si no hay equipos en clasificación (p. ej., fases eliminatorias de CL), construir base mínima desde partidos
+    if not teams and selected_matches:
+        t_names = {}
+        for m in selected_matches:
+            for side in ("homeTeam", "awayTeam"):
+                ti = m.get(side) or {}
+                nm = ti.get("name")
+                if nm and nm not in t_names:
+                    t_names[nm] = {
+                        "api_id": int(ti.get("id", 0)),
+                        "name": nm,
+                        "short": (ti.get("tla") or nm[:3]).upper(),
+                        "p": 1,
+                        "w": 0,
+                        "d": 0,
+                        "l": 0,
+                        "gf": 1,
+                        "ga": 1,
+                        "pts": 0,
+                    }
+        teams = list(t_names.values())
 
     fixtures: List[Dict[str, Any]] = []
-    for idx, m in enumerate(selected_matches[:15], start=1):
+    for idx, m in enumerate(selected_matches, start=1):
         home_name = ((m.get("homeTeam") or {}).get("name")) or "Local"
         away_name = ((m.get("awayTeam") or {}).get("name")) or "Visitante"
         utc_raw = (m.get("utcDate") or "")[:16].replace("T", " ")
-        matchday = m.get("matchday", "—")
+        matchday = m.get("matchday", current_matchday or "—")
+        stage = m.get("stage") or ""
         status = m.get("status", "TIMED")
 
         fixtures.append(
             {
-                "id": f"M-{m.get('id', idx)}",
+                "id": f"{comp_code}-M-{m.get('id', idx)}",
+                "competition_code": comp_code,
                 "matchday": matchday,
+                "stage": stage,
                 "status": status,
                 "home": home_name,
                 "away": away_name,
                 "kickoff": f"{utc_raw} UTC" if utc_raw else "Fecha por confirmar",
                 "news_home": 1.00,
                 "news_away": 1.00,
-                "news_note": f"Calendario oficial API · Jornada {matchday} · Estado: {status}.",
+                "news_note": f"{comp_code} · Jornada {matchday}" + (f" ({stage})" if stage else "") + f" · {status}.",
                 "odds": {
                     "home": 2.15,
                     "draw": 3.50,
@@ -371,24 +451,48 @@ def fetch_live_pl_data(api_key: str) -> Tuple[bool, str, str, Dict[str, Any]]:
             }
         )
 
-    if not fixtures:
-        return False, "SIN PARTIDOS", "La API no devolvió partidos programados o recientes.", {}
-
-    season_info = standings_json.get("season") or {}
     start_yr = (season_info.get("startDate") or "")[:4]
     end_yr = (season_info.get("endDate") or "")[2:4]
     season_label = f"{start_yr}/{end_yr}" if start_yr and end_yr else "Actual"
 
+    if not fixtures:
+        return (
+            True,
+            "HTTP 200 · SIN PENDIENTES",
+            f"Conexión activa ({comp_code} · Temp. {season_label}), sin partidos pendientes por jugar en la jornada actual.",
+            {
+                "competition_code": comp_code,
+                "season": season_label,
+                "matchday": current_matchday,
+                "teams": teams,
+                "fixtures": [],
+            },
+        )
+
     return (
         True,
         "HTTP 200",
-        f"Conexión activa con football-data.org ({len(teams)} equipos · {len(fixtures)} partidos · Temporada {season_label}).",
+        f"Conexión activa ({comp_code} · Jornada {current_matchday or '—'} · {len(fixtures)} partidos por jugar · Temp. {season_label}).",
         {
+            "competition_code": comp_code,
             "season": season_label,
+            "matchday": current_matchday,
             "teams": teams,
             "fixtures": fixtures,
         },
     )
+
+
+def fetch_live_data(api_key: str, comp_code: str) -> Tuple[bool, str, str, Dict[str, Any]]:
+    clean_key = (api_key or "").strip()
+    if not clean_key:
+        return (
+            False,
+            "SIN API KEY",
+            "Configura FOOTBALL_DATA_API_KEY en .streamlit/secrets.toml, en el entorno o en DEFAULT_API_KEY.",
+            {},
+        )
+    return _cached_competition_request(clean_key, comp_code)
 
 
 # ==============================================================================
@@ -415,11 +519,12 @@ def evaluate_fixture_1x2(
     kelly_fraction: float = 0.25,
 ) -> Dict[str, Any]:
     by_name = {t["name"]: t for t in teams}
-    home_t = by_name.get(fixture["home"], teams[0])
-    away_t = by_name.get(fixture["away"], teams[0])
+    fallback_team = {"name": fixture["home"], "short": fixture["home"][:3].upper(), "p": 1, "gf": 1, "ga": 1}
+    home_t = by_name.get(fixture["home"], teams[0] if teams else fallback_team)
+    away_t = by_name.get(fixture["away"], teams[0] if teams else fallback_team)
 
-    total_played = sum(max(t["p"], 1) for t in teams)
-    total_goals = sum(t["gf"] for t in teams)
+    total_played = sum(max(t["p"], 1) for t in teams) if teams else 2
+    total_goals = sum(t["gf"] for t in teams) if teams else 2
     league_avg_goals = max((total_goals / total_played) if total_played else 1.45, 0.8)
 
     h_p = max(home_t["p"], 1)
@@ -569,7 +674,10 @@ def build_combo_picks(
 
         stake_amt = round(bankroll * adj_kelly, 2)
         summary_matches = " | ".join(f"{g['partido']}: {g['seleccion']} (@{g['cuota']:.2f})" for g in group)
-        short_legs = " + ".join(f"{g['partido'].split(' vs ')[0][:8]}/{g['partido'].split(' vs ')[-1][:8]} ({g['seleccion'].split(' ')[0]})" for g in group)
+        short_legs = " + ".join(
+            f"{g['partido'].split(' vs ')[0][:8]}/{g['partido'].split(' vs ')[-1][:8]} ({g['seleccion'].split(' ')[0]})"
+            for g in group
+        )
 
         combos.append(
             {
@@ -593,25 +701,82 @@ def build_combo_picks(
 
 
 # ==============================================================================
-# 6. RESOLUCIÓN AUTOMÁTICA EN CADA EJECUCIÓN Y DIAGNÓSTICO DE ENTORNO
+# 6. RESOLUCIÓN AUTOMÁTICA, SELECCIÓN DE LIGA Y DIAGNÓSTICO DE ENTORNO
 # ==============================================================================
 conn = init_ledger_db()
 resolved_token, token_source = resolve_api_key_with_source()
 
-ok, code_str, detail, payload = fetch_live_pl_data(resolved_token)
-st.session_state.api_key = resolved_token
-st.session_state.connected = ok
-st.session_state.status_code = code_str
-st.session_state.status_detail = detail
-if ok:
-    st.session_state.live_payload = payload
-else:
-    st.session_state.live_payload = {}
-
+if "selected_league_name" not in st.session_state:
+    st.session_state.selected_league_name = "Premier League"
 if "draft_bet" not in st.session_state:
     st.session_state.draft_bet = None
 if "jump_to_ledger" not in st.session_state:
     st.session_state.jump_to_ledger = False
+
+with st.sidebar:
+    st.title("🔌 Conexión & Liga")
+
+    selected_league_name = st.selectbox(
+        "Competición",
+        options=list(COMPETICIONES.keys()),
+        index=list(COMPETICIONES.keys()).index(st.session_state.selected_league_name),
+        key="league_selector",
+    )
+    if selected_league_name != st.session_state.selected_league_name:
+        st.session_state.selected_league_name = selected_league_name
+
+    if st.button("🔄 Actualizar datos de la API", use_container_width=True):
+        _cached_competition_request.clear()
+        st.rerun()
+
+    selected_comp_code = COMPETICIONES[selected_league_name]
+
+    with st.expander("🛠️ Diagnóstico de Credenciales y Ruta", expanded=False):
+        st.caption(f"**Ruta de ejecución:** `{os.getcwd()}`")
+        st.caption(f"**Archivo actual:** `{__file__}`")
+        st.caption(f"**Origen detectado:** `{token_source}`")
+        st.caption(f"**Longitud del token:** `{len(resolved_token)}`")
+
+    st.caption(f"Token activo: `{mask_api_key(resolved_token)}`")
+
+    ok, code_str, detail, payload = fetch_live_data(resolved_token, selected_comp_code)
+    st.session_state.api_key = resolved_token
+    st.session_state.connected = ok
+    st.session_state.status_code = code_str
+    st.session_state.status_detail = detail
+
+    # Mantener caché de ajustes manuales por competición
+    if "league_fixtures_cache" not in st.session_state:
+        st.session_state.league_fixtures_cache = {}
+
+    if ok:
+        if selected_comp_code not in st.session_state.league_fixtures_cache:
+            st.session_state.league_fixtures_cache[selected_comp_code] = payload["fixtures"]
+        st.session_state.live_payload = payload
+
+    box_cls = "status-ok" if ok else "status-err"
+    st.markdown(
+        f"""
+        <div class="status-box {box_cls}">
+            <strong>{code_str}</strong><br/>
+            <span>{detail}</span>
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
+    if ok:
+        st.divider()
+        st.subheader("🎯 Filtros 1X2 (> 2.00 & +EV)")
+        min_odds = st.slider("Cuota mínima", min_value=2.01, max_value=6.00, value=2.05, step=0.05)
+        min_ev_pct = st.slider("Valor Esperado mínimo (+EV %)", min_value=0.0, max_value=30.0, value=3.0, step=0.5)
+        bankroll = st.number_input("Bankroll ($)", min_value=50.0, max_value=1000000.0, value=1000.0, step=50.0)
+        kelly_fraction = st.slider("Fracción de Kelly", min_value=0.05, max_value=0.50, value=0.25, step=0.05)
+
+        st.divider()
+        st.subheader("📐 Ajuste Poisson y Noticias")
+        home_adv = st.slider("Factor ventaja local", min_value=1.00, max_value=1.35, value=1.12, step=0.01)
+        news_weight = st.slider("Peso noticias / bajas", min_value=0.0, max_value=1.50, value=0.65, step=0.05)
 
 
 def stage_bet_for_ledger(pick: Dict[str, Any]) -> None:
@@ -640,50 +805,14 @@ def stage_bet_for_ledger(pick: Dict[str, Any]) -> None:
     st.session_state.jump_to_ledger = True
 
 
-with st.sidebar:
-    st.title("🔌 Conexión API")
-
-    with st.expander("🛠️ Diagnóstico de Credenciales y Ruta", expanded=not ok):
-        st.caption(f"**Ruta de ejecución:** `{os.getcwd()}`")
-        st.caption(f"**Archivo actual:** `{__file__}`")
-        st.caption(f"**Origen detectado:** `{token_source}`")
-        st.caption(f"**Longitud del token:** `{len(resolved_token)}`")
-
-    st.caption(f"Token activo: `{mask_api_key(resolved_token)}`")
-
-    box_cls = "status-ok" if ok else "status-err"
-    st.markdown(
-        f"""
-        <div class="status-box {box_cls}">
-            <strong>{code_str}</strong><br/>
-            <span>{detail}</span>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
-
-    if ok:
-        st.divider()
-        st.subheader("🎯 Filtros 1X2 (> 2.00 & +EV)")
-        min_odds = st.slider("Cuota mínima", min_value=2.01, max_value=6.00, value=2.05, step=0.05)
-        min_ev_pct = st.slider("Valor Esperado mínimo (+EV %)", min_value=0.0, max_value=30.0, value=3.0, step=0.5)
-        bankroll = st.number_input("Bankroll ($)", min_value=50.0, max_value=1000000.0, value=1000.0, step=50.0)
-        kelly_fraction = st.slider("Fracción de Kelly", min_value=0.05, max_value=0.50, value=0.25, step=0.05)
-
-        st.divider()
-        st.subheader("📐 Ajuste Poisson y Noticias")
-        home_adv = st.slider("Factor ventaja local", min_value=1.00, max_value=1.35, value=1.12, step=0.01)
-        news_weight = st.slider("Peso noticias / bajas", min_value=0.0, max_value=1.50, value=0.65, step=0.05)
-
-
 # ==============================================================================
 # 7. BLOQUEO TOTAL SI NO HAY CONEXIÓN EXITOSA CON LA API
 # ==============================================================================
-st.title("⚽ PL Quant Edge — Mercado 1X2 Live Engine")
+st.title(f"⚽ Quant Edge — {selected_league_name} (1X2)")
 
 if not ok:
     st.error(f"**{code_str}:** {detail}")
-    st.caption("No se muestra información de equipos, calendario ni pronósticos sin conexión activa con la API.")
+    st.caption("No se muestra información de equipos, jornada ni pronósticos sin conexión activa con la API.")
     st.stop()
 
 
@@ -691,22 +820,23 @@ if not ok:
 # 8. CARGA DE CSV DE CUOTAS 1X2 Y CONTENIDO PRINCIPAL (HTTP 200)
 # ==============================================================================
 teams = st.session_state.live_payload["teams"]
-base_fixtures = st.session_state.live_payload["fixtures"]
+base_fixtures = st.session_state.league_fixtures_cache.get(selected_comp_code, st.session_state.live_payload["fixtures"])
 season_label = st.session_state.live_payload["season"]
+current_md = st.session_state.live_payload.get("matchday")
 
 st.success(f"**{code_str}:** {detail}")
 
-with st.expander("📤 Cargar Cuotas 1X2 desde CSV", expanded=True):
+with st.expander("📤 Cargar Cuotas 1X2 desde CSV", expanded=False):
     c_up, c_tpl = st.columns([2.5, 1])
     uploaded_csv = c_up.file_uploader(
         "Sube tu archivo CSV con cuotas 1X2 (columnas: home_team, away_team, home, draw, away)",
         type=["csv"],
-        key="csv_1x2_uploader",
+        key=f"csv_1x2_uploader_{selected_comp_code}",
     )
     c_tpl.download_button(
         "📄 Descargar Plantilla CSV",
         data=build_csv_template(base_fixtures),
-        file_name="plantilla_cuotas_1x2_pl.csv",
+        file_name=f"plantilla_cuotas_1x2_{selected_comp_code.lower()}.csv",
         mime="text/csv",
         use_container_width=True,
     )
@@ -716,9 +846,17 @@ with st.expander("📤 Cargar Cuotas 1X2 desde CSV", expanded=True):
         try:
             df_uploaded = pd.read_csv(uploaded_csv)
             fixtures, matched = apply_csv_odds_to_fixtures(base_fixtures, df_uploaded)
-            st.success(f"CSV aplicado: {matched} de {len(base_fixtures)} partidos actualizados con cuotas 1X2.")
+            st.session_state.league_fixtures_cache[selected_comp_code] = fixtures
+            st.success(f"CSV aplicado: {matched} de {len(base_fixtures)} partidos por jugar actualizados con cuotas 1X2.")
         except Exception as exc:
             st.error(f"Error al procesar el CSV: {exc}")
+
+if not fixtures:
+    st.info(
+        f"No hay partidos pendientes por jugar en la jornada actual ({current_md or '—'}) para **{selected_league_name}**. "
+        "Selecciona otra competición desde la barra lateral."
+    )
+    st.stop()
 
 evaluated_fixtures = [
     {
@@ -744,6 +882,7 @@ for item in evaluated_fixtures:
         if m["cumple"]:
             qualified_picks.append(
                 {
+                    "Competición": fx["competition_code"],
                     "Partido": f"{fx['home']} vs {fx['away']}",
                     "Horario": fx["kickoff"],
                     "Mercado": m["mercado"],
@@ -777,13 +916,13 @@ combos_3x = build_combo_picks(
 )
 
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("Partidos del Calendario", len(fixtures))
+m1.metric("Por Jugar en Jornada", f"{len(fixtures)} (J{current_md or '—'})")
 m2.metric("Alertas 1X2 (> 2.00 & +EV)", len(qualified_picks))
 m3.metric("Combinadas 2x / 3x", f"{len(combos_2x)} / {len(combos_3x)}")
 m4.metric("Stake Kelly Total", f"${sum(p['Stake ($)'] for p in qualified_picks):,.2f}")
 
 section_options = [
-    "📊 Calendario & Pronósticos 1X2",
+    "📊 Jornada & Pronósticos 1X2",
     "🚨 Alertas & Bitácora",
     "📋 Clasificación Oficial API",
 ]
@@ -802,12 +941,12 @@ active_section = st.radio(
     label_visibility="collapsed",
 )
 
-if active_section == "📊 Calendario & Pronósticos 1X2":
+if active_section == "📊 Jornada & Pronósticos 1X2":
     fixture_labels = [
         f"J{x['fixture']['matchday']} · {x['fixture']['home']} vs {x['fixture']['away']} ({x['fixture']['kickoff']})"
         for x in evaluated_fixtures
     ]
-    sel_idx = st.selectbox("Selecciona un partido del calendario:", range(len(fixture_labels)), format_func=lambda i: fixture_labels[i])
+    sel_idx = st.selectbox("Selecciona un partido por jugar de la jornada:", range(len(fixture_labels)), format_func=lambda i: fixture_labels[i])
 
     cur_fx = evaluated_fixtures[sel_idx]["fixture"]
     cur_an = evaluated_fixtures[sel_idx]["analysis"]
@@ -825,13 +964,15 @@ if active_section == "📊 Calendario & Pronósticos 1X2":
         o_away = o3.number_input("Cuota Visitante (2)", min_value=1.05, max_value=25.0, value=float(cur_fx["odds"]["away"]), step=0.05)
 
         if st.button("Guardar cambios del partido"):
-            st.session_state.live_payload["fixtures"][sel_idx]["news_home"] = new_nh
-            st.session_state.live_payload["fixtures"][sel_idx]["news_away"] = new_na
-            st.session_state.live_payload["fixtures"][sel_idx]["odds"] = {
+            updated_list = [dict(item) for item in st.session_state.league_fixtures_cache[selected_comp_code]]
+            updated_list[sel_idx]["news_home"] = new_nh
+            updated_list[sel_idx]["news_away"] = new_na
+            updated_list[sel_idx]["odds"] = {
                 "home": o_home,
                 "draw": o_draw,
                 "away": o_away,
             }
+            st.session_state.league_fixtures_cache[selected_comp_code] = updated_list
             st.rerun()
 
     k1, k2, k3 = st.columns(3)
@@ -875,14 +1016,14 @@ elif active_section == "🚨 Alertas & Bitácora":
                 f"**{pick['Partido']}** · {pick['Selección']} · Cuota `{pick['Cuota']}` · "
                 f"+EV `{pick['+EV (%)']}%` · Stake Kelly `${pick['Stake ($)']:.2f}`"
             )
-            if c_btn.button("📌 Cargar en Bitácora", key=f"stage_pick_{idx_p}", use_container_width=True):
+            if c_btn.button("📌 Cargar en Bitácora", key=f"stage_pick_{selected_comp_code}_{idx_p}", use_container_width=True):
                 stage_bet_for_ledger(pick)
                 st.rerun()
 
         st.download_button(
             "📥 Exportar Alertas 1X2 (CSV)",
             data=df_alerts.to_csv(index=False).encode("utf-8"),
-            file_name="alertas_1x2_premier_league_live.csv",
+            file_name=f"alertas_1x2_{selected_comp_code.lower()}_live.csv",
             mime="text/csv",
         )
     else:
@@ -919,11 +1060,11 @@ elif active_section == "🚨 Alertas & Bitácora":
                     f"**2x ({cb['Prob. Conjunta (%)']}% prob. · @{cb['Cuota Total']} · +EV {cb['+EV (%)']}%):** "
                     f"{cb['Partidos y Selecciones']}"
                 )
-                if cc_btn.button("📌 A Bitácora", key=f"stage_c2_{idx_c2}", use_container_width=True):
+                if cc_btn.button("📌 A Bitácora", key=f"stage_c2_{selected_comp_code}_{idx_c2}", use_container_width=True):
                     stage_bet_for_ledger(cb)
                     st.rerun()
         else:
-            st.info("Se necesitan al menos 2 partidos con selecciones 1X2 para formar combinadas 2x.")
+            st.info("Se necesitan al menos 2 partidos por jugar en la jornada para formar combinadas 2x.")
 
     with tab_c3:
         if combos_3x:
@@ -948,16 +1089,16 @@ elif active_section == "🚨 Alertas & Bitácora":
                     f"**3x ({cb['Prob. Conjunta (%)']}% prob. · @{cb['Cuota Total']} · +EV {cb['+EV (%)']}%):** "
                     f"{cb['Partidos y Selecciones']}"
                 )
-                if cc_btn.button("📌 A Bitácora", key=f"stage_c3_{idx_c3}", use_container_width=True):
+                if cc_btn.button("📌 A Bitácora", key=f"stage_c3_{selected_comp_code}_{idx_c3}", use_container_width=True):
                     stage_bet_for_ledger(cb)
                     st.rerun()
         else:
-            st.info("Se necesitan al menos 3 partidos con selecciones 1X2 para formar combinadas 3x.")
+            st.info("Se necesitan al menos 3 partidos por jugar en la jornada para formar combinadas 3x.")
 
     st.divider()
     st.subheader("📒 Bitácora de Apuestas")
 
-    default_match = f"{fixtures[0]['home']} vs {fixtures[0]['away']}" if fixtures else "Premier League"
+    default_match = f"{fixtures[0]['home']} vs {fixtures[0]['away']}" if fixtures else selected_league_name
     default_sel = "1X2 · Gana Local"
     default_odds = 2.15
     default_stake = 25.0
@@ -1063,25 +1204,28 @@ elif active_section == "🚨 Alertas & Bitácora":
                 st.rerun()
 
 else:
-    st.subheader(f"📋 Clasificación Premier League ({season_label})")
-    avg_gf = max(sum(t["gf"] for t in teams) / max(sum(t["p"] for t in teams), 1), 0.8)
-    standings_rows = []
-    for pos, t in enumerate(teams, start=1):
-        p = max(t["p"], 1)
-        standings_rows.append(
-            {
-                "Pos": pos,
-                "Equipo": t["name"],
-                "PJ": t["p"],
-                "G": t["w"],
-                "E": t["d"],
-                "P": t["l"],
-                "GF": t["gf"],
-                "GC": t["ga"],
-                "DG": t["gf"] - t["ga"],
-                "Pts": t["pts"],
-                "Ataque (α)": round((t["gf"] / p) / avg_gf, 2),
-                "Defensa (β)": round((t["ga"] / p) / avg_gf, 2),
-            }
-        )
-    st.dataframe(pd.DataFrame(standings_rows), use_container_width=True, hide_index=True)
+    st.subheader(f"📋 Clasificación {selected_league_name} ({season_label})")
+    if teams:
+        avg_gf = max(sum(t["gf"] for t in teams) / max(sum(t["p"] for t in teams), 1), 0.8)
+        standings_rows = []
+        for pos, t in enumerate(teams, start=1):
+            p = max(t["p"], 1)
+            standings_rows.append(
+                {
+                    "Pos": pos,
+                    "Equipo": t["name"],
+                    "PJ": t["p"],
+                    "G": t["w"],
+                    "E": t["d"],
+                    "P": t["l"],
+                    "GF": t["gf"],
+                    "GC": t["ga"],
+                    "DG": t["gf"] - t["ga"],
+                    "Pts": t["pts"],
+                    "Ataque (α)": round((t["gf"] / p) / avg_gf, 2),
+                    "Defensa (β)": round((t["ga"] / p) / avg_gf, 2),
+                }
+            )
+        st.dataframe(pd.DataFrame(standings_rows), use_container_width=True, hide_index=True)
+    else:
+        st.info("No hay tabla de clasificación disponible para esta competición o fase.")
